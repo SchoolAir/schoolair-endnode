@@ -379,3 +379,50 @@ def test_deadline_rollback_also_tells_the_flower(sandbox):
     sandbox.write_pending(deadline_offset_seconds=-1)
     sandbox.run("--check")
     assert (sandbox.tmp_path / "flower" / "rolled-back").exists()
+
+
+# ── the confirmation racing a check (unit 26a14, 2026-11-28) ─────────────────
+
+def _confirm_during_check(sandbox):
+    """A systemctl that deletes the pending file the first time it is called,
+    as jobs/ingest.py's confirmation does while a check is running."""
+    bin_dir = Path(sandbox.env["PATH"].split(":")[0])
+    (bin_dir / "systemctl").write_text(f"""#!/usr/bin/env bash
+rm -f "{sandbox.pending_file}"
+[ "$1" = "show" ] && echo 0
+exit 0
+""")
+
+
+@pytest.mark.parametrize("deadline_offset", [600, -10])
+def test_check_does_not_roll_back_an_update_confirmed_while_it_ran(sandbox, deadline_offset):
+    target = sandbox.tmp_path / "app" / "version.txt"
+    target.parent.mkdir(parents=True)
+    sandbox.back_up(target, "OLD")
+    target.write_text("NEW")
+    sandbox.write_pending(deadline_offset_seconds=deadline_offset, watched=list(WATCHED_SERVICES))
+    _confirm_during_check(sandbox)
+
+    result = sandbox.run("--check")
+
+    assert result.returncode == 0, result.stderr
+    assert target.read_text() == "NEW", result.stdout + result.stderr
+    assert not (sandbox.tmp_path / "flower" / "rolled-back").exists()
+    assert not Path(str(sandbox.pending_file) + ".rolling-back").exists()
+
+
+def test_check_rollback_claims_the_pending_file_and_cleans_up(sandbox):
+    target = sandbox.tmp_path / "app" / "version.txt"
+    target.parent.mkdir(parents=True)
+    sandbox.back_up(target, "OLD")
+    target.write_text("NEW")
+    sandbox.write_pending(deadline_offset_seconds=-10)
+    (sandbox.tmp_path / "flower").mkdir()
+
+    result = sandbox.run("--check")
+
+    assert target.read_text() == "OLD"
+    assert (sandbox.tmp_path / "flower" / "rolled-back").read_text().strip() == "1.0.1 -> 1.0.0"
+    assert "1.0.1" in (sandbox.tmp_path / "rolled-back-versions").read_text()
+    assert not sandbox.pending_file.exists()
+    assert not Path(str(sandbox.pending_file) + ".rolling-back").exists()
