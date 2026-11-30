@@ -50,9 +50,30 @@ def test_touching_the_file_again_extends_a_demo(tmp_path):
 
 
 def test_config_defaults_and_overrides():
-    assert load_config({}) == DEFAULTS
+    assert load_config({}) == {**DEFAULTS, "always": False}
     assert load_config({"demo": {"sample_seconds": 5}})["sample_seconds"] == 5
-    assert load_config({"demo": {"sample_seconds": 0, "max_minutes": "long"}}) == DEFAULTS
+    assert load_config({"demo": {"sample_seconds": 0, "max_minutes": "long"}}) == {**DEFAULTS, "always": False}
+    assert load_config({"demo": {"always": True}})["always"] is True
+    assert load_config({"demo": {"always": "yes"}})["always"] is False      # only a real true
+
+
+def test_always_creates_the_file_and_never_expires(tmp_path, capsys):
+    f = tmp_path / "demo"
+    d = DemoSwitch(load_config({"demo": {"always": True}}), path=str(f))
+    assert d.active() is True and f.exists()                         # created (after a boot)
+    assert "always-on demo unit" in capsys.readouterr().out
+    t = time.time()
+    for hours in (3, 30, 300):                                       # days on display
+        assert d.active(now=t + hours * 3600) is True and f.exists()
+    f.unlink()                                                       # someone rm's it
+    assert d.active() is True and f.exists()
+
+
+def test_always_off_keeps_the_ad_hoc_expiry(tmp_path):
+    f = tmp_path / "demo"
+    f.touch()
+    d = DemoSwitch(load_config({"demo": {"always": False}}), path=str(f))
+    assert d.active(now=time.time() + 121 * 60) is False and not f.exists()
 
 
 async def test_sampling_loop_runs_at_demo_cadence_regardless_of_incident(tmp_path, monkeypatch):
@@ -104,3 +125,32 @@ async def test_take_sample_labels_the_mode(tmp_path):
          patch("jobs.ingest.state") as mock_state:
         await ingest._take_sample([])
     assert mock_state.set.call_args.kwargs.get("mode") == "demo"
+
+
+async def test_uploads_in_demo_say_data_mode_demo(tmp_path):
+    """The server keeps data.mode as it is (measurements.data), so dashboards can leave demo readings out."""
+    f = tmp_path / "demo"; f.touch()
+    ingest._demo = DemoSwitch({"sample_seconds": 3, "max_minutes": 120}, path=str(f))
+    ingest._samples, ingest._demo_in_window = [], False
+    with patch("jobs.ingest.read_sensor", return_value={"sen6x": {"co2": 500}}), \
+         patch("jobs.ingest.load_criteria", return_value=[]), \
+         patch("jobs.ingest.state"):
+        await ingest._run_read({}, [])
+        assert ingest._pending_live["data"]["mode"] == "demo"
+        assert ingest._pending_live["data"]["sen6x"]["co2"] == 500
+        f.unlink()                                         # demo over: the next interval is a normal reading
+        await ingest._run_read({}, [])
+        assert "mode" not in ingest._pending_live["data"]
+
+
+async def test_a_demo_anywhere_in_the_interval_labels_its_upload(tmp_path):
+    f = tmp_path / "demo"; f.touch()
+    ingest._demo = DemoSwitch({"sample_seconds": 3, "max_minutes": 120}, path=str(f))
+    ingest._samples, ingest._demo_in_window = [], False
+    with patch("jobs.ingest.read_sensor", return_value={"sen6x": {"co2": 500}}), \
+         patch("jobs.ingest.load_criteria", return_value=[]), \
+         patch("jobs.ingest.state"):
+        await ingest._take_sample([])                      # a demo sample mid-interval
+        f.unlink()
+        await ingest._run_read({}, [])                     # boundary sample after the demo ended
+    assert ingest._pending_live["data"]["mode"] == "demo"

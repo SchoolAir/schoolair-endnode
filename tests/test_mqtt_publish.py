@@ -133,6 +133,14 @@ def test_outdoor_unit_sends_voc_and_nox():
 def test_demo_mode_is_marked():
     r = json.loads(dict(mp.messages_for({**GOOD, "mode": "demo"}, "p/U"))["p/U/readings"])
     assert r["mode"] == "demo"
+    assert dict(mp.messages_for({**GOOD, "mode": "demo"}, "p/U"))["p/U/mode"] == "demo"
+    assert dict(mp.messages_for(GOOD, "p/U"))["p/U/mode"] == "normal"
+    assert "p/U/mode" not in dict(mp.messages_for({"recorded_at": "t", "error": "x"}, "p/U"))   # failed read: keep the last
+
+
+def test_mode_is_a_text_sensor_for_home_assistant():
+    (topic, payload), = mp.discovery_messages(["mode"], "X76VJRCCFP", "b", {"kind": "flower", "sticker": "X76VJ"}, "homeassistant")
+    assert "unit_of_measurement" not in json.loads(payload)
 
 
 def test_info_says_flower_or_box(tmp_path, monkeypatch):

@@ -20,6 +20,8 @@ Topics, under MQTT_TOPIC_PREFIX (default schoolair/v1/units) and the unit ID:
     .../{unit}/temperature  21.4         (also pm1, pm4, pm10, humidity,
                                           voc, nox: whatever the sensor has)
     .../{unit}/readings     {"v": 1, "t": "...", "co2": 905, ...}   for scripts
+    .../{unit}/mode         normal       normal / incident / demo (demo = a display
+                                          unit people blow on: not a real reading)
     .../{unit}/online       true / false (false is sent by the broker when the
                                           unit vanishes: MQTT's "last will")
     .../{unit}/info         {"v": 1, "kind": "flower", "sensor": "indoor", ...}
@@ -213,6 +215,7 @@ def messages_for(doc: dict, base: str) -> list:
     if doc.get("mode") and doc["mode"] != "normal":
         reading["mode"] = doc["mode"]            # "demo" or "incident": faster samples
     out.append((f"{base}/readings", json.dumps(reading)))
+    out.append((f"{base}/mode", doc.get("mode") or "normal"))   # a page can say "Demo unit"
     return out
 
 
@@ -347,11 +350,12 @@ HA_SENSORS = {
     "flower_height": ("Flower height", "mm", "distance", False),
     "flower_state":  ("Flower position", None, None, True),
     "flower_activity": ("Flower activity", None, None, True),
+    "mode":          ("Mode", None, None, True),
     "wifi_ssid":     ("Wi-Fi network", None, None, True),
     "wifi_rssi":     ("Wi-Fi signal", "dBm", "signal_strength", True),
     "uptime":        ("Uptime", "s", "duration", True),
 }
-_TEXT_SENSORS = {"flower_state", "flower_activity", "wifi_ssid"}
+_TEXT_SENSORS = {"flower_state", "flower_activity", "wifi_ssid", "mode"}
 
 
 def discovery_messages(names, unit: str, base: str, info: dict, ha_prefix: str) -> list:

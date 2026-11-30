@@ -114,7 +114,7 @@ def _confirm_update_if_pending() -> None:
     except OSError as e:
         print(f"[OTA] Warning: could not clear pending-update marker: {e}")
 
-VERSION = "2.3.33"
+VERSION = "2.3.34"
 
 
 def _version_tuple(v: str) -> tuple[int, ...]:
@@ -165,6 +165,7 @@ NTP_STEP_THRESHOLD_S = 30  # divergence above this (seconds) indicates an NTP st
 # ── Upload state ──────────────────────────────────────────────────────────────
 
 _samples:           list[dict]    = []     # this upload interval's samples, oldest first
+_demo_in_window:    bool          = False  # demo mode was on at a sample this interval: the upload says data.mode = "demo"
 _last_kept_mono:    float | None  = None   # when the last sample went into _samples (monotonic)
 _incident:          IncidentDetector = IncidentDetector()   # reconfigured from settings.json in ingest_loop()
 _demo:              DemoSwitch = DemoSwitch()                 # /run/schoolair/demo; see jobs/demo.py
@@ -1325,7 +1326,7 @@ async def _take_sample(active_sensors: list, recorded_at: str | None = None, kee
     per SAMPLE_SECONDS goes into the upload mean (or this one when `keep`,
     the upload-boundary sample), so incident-mode readings every 10 s don't
     weigh more in the 5/15-minute average than a calm minute does."""
-    global _last_kept_mono, _sensor_failing, _sensor_failing_since
+    global _last_kept_mono, _sensor_failing, _sensor_failing_since, _demo_in_window
     if recorded_at is None:
         recorded_at = datetime.now(timezone.utc).isoformat()
     try:
@@ -1360,6 +1361,8 @@ async def _take_sample(active_sensors: list, recorded_at: str | None = None, kee
     elif change == "end":
         print(f"[incident] steady for {_incident.cfg['steady_minutes']:g} min — back to every {SAMPLE_SECONDS}s")
 
+    if _demo.active():
+        _demo_in_window = True
     if keep or _last_kept_mono is None or now - _last_kept_mono >= SAMPLE_SECONDS - 1:
         _samples.append(data)
         _last_kept_mono = now
@@ -1373,11 +1376,12 @@ async def _run_read(settings: dict, active_sensors: list):
     Alerts look at the boundary sample itself, as they did when it was the only
     read: a mean would dilute the spike that verification then re-checks. If
     that sample fails, the interval's earlier samples are still uploaded."""
-    global _pending_live, _samples
+    global _pending_live, _samples, _demo_in_window
 
     recorded_at = datetime.now(timezone.utc).isoformat()
     data = await _take_sample(active_sensors, recorded_at, keep=True)
     samples, _samples = _samples, []
+    demo, _demo_in_window = _demo_in_window, False
     if not samples:
         if not _sen6x_missing():
             return  # no successful read this interval: nothing to send
@@ -1392,6 +1396,12 @@ async def _run_read(settings: dict, active_sensors: list):
         return
 
     entry = {"data": average_readings(samples), "recorded_at": recorded_at, "severity": 0}
+    if demo:
+        # Demo mode was on during this interval (kids blowing on a display
+        # unit): label the reading so the server can leave it out. It sits in
+        # data because only data survives the offline queue; the server keeps
+        # keys beside sen6x as they are (measurements.data).
+        entry["data"]["mode"] = "demo"
 
     criteria = load_criteria() if data is not None else []
     if criteria:

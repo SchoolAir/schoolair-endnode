@@ -575,7 +575,11 @@ Pi reads and drains at the higher cadence (school hours).
   file to end it; it ends by itself after `max_minutes` (120, from the file's
   mtime, so a new `touch` extends it) and at reboot. Uploads are unchanged.
   Each switch is logged, `latest.json` carries `"mode": "demo"`, and the local
-  dashboard shows it. See `jobs/demo.py`.
+  dashboard shows it. Uploads taken while demo mode was on carry
+  `data.mode = "demo"` (absent otherwise), so the server can leave them out,
+  and MQTT sends `mode` (normal / incident / demo). A unit on permanent display
+  sets `"always": true`: the firmware then keeps the file there itself (after
+  a reboot or an `rm`) and it never expires. See `jobs/demo.py`.
 - `temp_offset_c` (default `0`): this unit's temperature correction in °C,
   for a sensor warmed by its enclosure. Measure the unit against a room
   thermometer and enter the difference, e.g. `-4.7` if it reads 4.7 °C high.
