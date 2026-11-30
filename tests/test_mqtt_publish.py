@@ -476,3 +476,44 @@ def test_discovery_one_device_per_unit_with_units_and_classes():
 def test_every_published_value_has_a_discovery_entry():
     names = set(mp.METRICS.values()) | {"no2", "wifi_ssid", "wifi_rssi", "uptime", "flower_height", "flower_state"}
     assert names <= set(mp.HA_SENSORS)
+
+
+def test_end_to_end_school_opts_in_then_out(broker, tmp_path):
+    """The server's reply turns the public broker on (the unit was waiting for
+    its default broker), then off: the broker forgets every value it had."""
+    paho, port, mode = broker
+    if mode != "password":
+        pytest.skip("the public broker always needs the unit's login")
+    latest = tmp_path / "latest.json"
+    latest.write_text(json.dumps(GOOD))
+    env = tmp_path / ".env"
+    env.write_text("MQTT_ENABLED=1\nMQTT_TOPIC_PREFIX=t/units\n")    # no MQTT_HOST: not hand-set
+    server = tmp_path / "mqtt-server.json"
+    clean = {k: v for k, v in os.environ.items() if not k.startswith("MQTT_")}
+    proc = subprocess.Popen(
+        [sys.executable, str(ROOT / "mqtt_publish.py")],
+        env={**clean, "PYTHONUNBUFFERED": "1", "SCHOOLAIR_ENV": str(env), "LATEST_READING_FILE": str(latest),
+             "FLOWER_MARKER": str(tmp_path / "no-flower"), "UNIT_TYPE_FILE": str(tmp_path / "no-type"),
+             "PROC_UPTIME": str(tmp_path / "none"), "PROC_WIRELESS": str(tmp_path / "none"),
+             "MQTT_SERVER_CONFIG": str(server), "SCHOOLAIR_MQTT_DEFAULT_HOST": "default-broker.invalid"},
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        time.sleep(1.5)
+        got, _ = _subscribe(paho, port, "viewer", "viewpw", "t/units/#", seconds=1.0)
+        assert got == {}                                  # not opted in: nothing anywhere
+        server.write_text(json.dumps({"public": True, "host": "127.0.0.1", "port": port, "tls": False,
+                                      "username": "unit", "password": "unitpw"}))
+        time.sleep(4)                                     # notices, starts again, connects, publishes
+        got, _ = _subscribe(paho, port, "viewer", "viewpw", "t/units/#", seconds=1.0)
+        unit = next(t.split("/")[2] for t in got)
+        base = f"t/units/{unit}"
+        assert got[f"{base}/co2"] == "905" and got[f"{base}/online"] == "true"
+        server.write_text(json.dumps({"public": False}))
+        time.sleep(4)
+        got, _ = _subscribe(paho, port, "viewer", "viewpw", "#", seconds=1.0)
+        assert got == {f"{base}/online": "false"}, got   # every retained value cleared
+        assert proc.poll() is None                        # still running, waiting for its default
+    finally:
+        proc.kill()
+        out = proc.communicate(timeout=5)[0]
+    assert "public broker 127.0.0.1" in out and "real-time data turned off: cleared" in out, out

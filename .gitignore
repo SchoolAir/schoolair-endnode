@@ -11,3 +11,5 @@ __pycache__/
 
 # deployment artifacts
 schoolair-dev.service
+# The server-given public broker login (mqtt_server_config.py): never commit
+config/mqtt-server.json*

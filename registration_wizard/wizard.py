@@ -1535,12 +1535,13 @@ async def register_and_save(reg: dict, ssid: "str | None", current_wifi: "str | 
     """Register with the server and save the result as run_registration() does.
     The Bluetooth flow and ssh_register.py (registration over SSH) both use it.
 
-    reg: token, nickname, site, environment, migrate (optional).
+    reg: token, nickname, site, environment, migrate (optional), mqtt_public
+    (optional: the school's real-time data choice from the card).
     ssid: the network joined for this registration (its profile is committed),
     or None when registering over the network the device is already on
     (current_wifi, recorded as the SSID). Returns (ok, friendly error message).
     """
-    success, hb_msg, device_auth_token = await _post_heartbeat({
+    body = {
         "token":       reg["token"],
         "mac_address": _get_mac_address(),
         "cpu_serial":  _get_cpu_serial(),
@@ -1548,7 +1549,10 @@ async def register_and_save(reg: dict, ssid: "str | None", current_wifi: "str | 
         "migrate":     reg.get("migrate", False),
         "new_asset":   {"nickname": reg["nickname"], "type": reg["environment"],
                         "site_name": reg.get("site") or None},
-    })
+    }
+    if isinstance(reg.get("mqtt_public"), bool):
+        body["mqtt_public"] = reg["mqtt_public"]   # the school's real-time data choice
+    success, hb_msg, device_auth_token = await _post_heartbeat(body)
     if not success:
         return False, _friendly_error(hb_msg)
 

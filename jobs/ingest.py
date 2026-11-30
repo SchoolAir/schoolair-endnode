@@ -43,6 +43,7 @@ from services.sensor import (read_sensor, extract_metric, average_readings, prob
 import db.queue as queue
 import device_identity
 import hardware_record
+import mqtt_server_config
 from atomic_file import write_atomic
 import jobs.aggregate as aggregate
 from jobs.incident import IncidentDetector, load_config as load_incident_config
@@ -114,7 +115,7 @@ def _confirm_update_if_pending() -> None:
     except OSError as e:
         print(f"[OTA] Warning: could not clear pending-update marker: {e}")
 
-VERSION = "2.3.35"
+VERSION = "2.3.36"
 
 
 def _version_tuple(v: str) -> tuple[int, ...]:
@@ -1159,6 +1160,12 @@ async def _handle_response(response: dict) -> None:
     _maybe_trigger_update(response)
     _maybe_redetect(response)
     _maybe_open_bluetooth(response)
+    try:
+        # The school's real-time data choice and the unit's broker login;
+        # schoolair-mqtt follows the file (mqtt_server_config.py).
+        mqtt_server_config.save_from_reply(response)
+    except OSError as e:
+        print(f"[mqtt] could not save the server's mqtt settings: {e}")
     schedule = response.get("schedule")
     if schedule and "active_start" in schedule and "active_end" in schedule:
         new_window = {"start": schedule["active_start"], "end": schedule["active_end"]}

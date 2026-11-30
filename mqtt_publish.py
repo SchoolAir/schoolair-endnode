@@ -52,6 +52,14 @@ to a new subscriber at once, so an app shows a value as soon as it connects.
 The unit ID is 10 characters whose first 5 are the sticker ID (see
 public_id()), so a teacher finds their unit by its sticker.
 
+Which broker. A school that opted in to real-time data (a checkbox at
+registration, "mqtt_public" on the card, switchable in the admin page) gets
+the public broker, mqtt.schoolair.org, and this unit's own login in the
+server's replies; mqtt_server_config.py keeps them in config/mqtt-server.json
+and this service follows that file: on, off (every retained value is cleared
+first), or a new login. A broker set by hand in .env (MQTT_HOST) wins over it.
+With neither, the in-house test broker where it is on the network.
+
 Settings, in the unit's .env (never in this repo):
 
     MQTT_ENABLED=0                 on unless set to 0 (Martin, 2026-11-27)
@@ -81,6 +89,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import device_identity  # noqa: E402
+import mqtt_server_config  # noqa: E402
 
 ENV_PATH = Path(os.getenv("SCHOOLAIR_ENV", str(HERE / ".env")))
 LATEST_FILE = os.getenv("LATEST_READING_FILE", "/run/schoolair/latest.json")
@@ -89,7 +98,7 @@ UNIT_TYPE_FILE = os.getenv("UNIT_TYPE_FILE", "/etc/schoolair-unit-type")
 FLOWER_CAL = os.getenv("FLOWER_CALIBRATION", "/home/admin/flower/calibration.json")
 PROC_WIRELESS = os.getenv("PROC_WIRELESS", "/proc/net/wireless")
 PROC_UPTIME = os.getenv("PROC_UPTIME", "/proc/uptime")
-DEFAULT_HOST = "cp-localmqtt.com"
+DEFAULT_HOST = os.getenv("SCHOOLAIR_MQTT_DEFAULT_HOST", "cp-localmqtt.com")   # override: tests only
 INGEST_PY = HERE / "jobs" / "ingest.py"      # holds VERSION
 
 POLL_S = 1.0          # how often latest.json is checked; samples come every ~15 s
@@ -182,6 +191,30 @@ def private_broker_address(host: str, resolve=socket.getaddrinfo):
         if ip.is_private and not ip.is_loopback:
             return addr
     return None
+
+
+def choose_broker(cfg: dict, env: dict, server) -> tuple:
+    """Which broker to use: (settings, source).
+
+    source "env":     a broker set by hand in .env (MQTT_HOST): a school's or
+                      home's own broker, or the test broker. Always wins.
+    source "server":  the public broker, because the school opted in to
+                      real-time data (mqtt_server_config: the server's reply).
+    source "default": the in-house test broker, only where it resolves to a
+                      private address (private_broker_address)."""
+    if env.get("MQTT_HOST", "").strip():
+        return cfg, "env"
+    if server and server.get("public"):
+        return {**cfg, "host": server["host"], "port": server["port"], "tls": server["tls"],
+                "username": server["username"], "password": server["password"]}, "server"
+    return cfg, "default"
+
+
+def clear_messages(topics) -> list:
+    """Empty retained payloads: the broker forgets each topic (opt-out), and
+    the unit says it is gone."""
+    out = [(t, "") for t in sorted(topics) if not t.endswith("/online")]
+    return out + [(t, "false") for t in sorted(topics) if t.endswith("/online")]
 
 
 def broker_is_private(host: str, resolve=socket.getaddrinfo) -> bool:
@@ -458,11 +491,31 @@ def read_latest(path: str = LATEST_FILE):
 
 # ── The service ──────────────────────────────────────────────────────────────
 
+def _server_config_stamp():
+    try:
+        return os.stat(mqtt_server_config.PATH).st_mtime_ns
+    except OSError:
+        return None
+
+
+def _restart(why: str):
+    """Start again with the new broker settings (same process id for systemd)."""
+    print(f"[mqtt] {why}: starting again with the new settings")
+    sys.stdout.flush()
+    os.execv(sys.executable, [sys.executable, "-u", *sys.argv])
+
+
 def main() -> int:
-    cfg = load_config({**read_env(ENV_PATH), **{k: v for k, v in os.environ.items() if k.startswith("MQTT_")}})
+    env = {**read_env(ENV_PATH), **{k: v for k, v in os.environ.items() if k.startswith("MQTT_")}}
+    cfg = load_config(env)
     if not cfg["enabled"]:
         print("[mqtt] MQTT_ENABLED=0 in .env: not publishing")
         return 0
+    stamp = _server_config_stamp()
+    server = mqtt_server_config.load()
+    cfg, source = choose_broker(cfg, env, server)
+    if source == "server":
+        print(f"[mqtt] the school opted in to real-time data: public broker {cfg['host']}")
 
     import paho.mqtt.client as mqtt               # on the Pi only; tests don't need it
 
@@ -471,11 +524,14 @@ def main() -> int:
     base = f"{cfg['prefix']}/{unit}"
     login = f"as {cfg['username']}" if cfg["username"] else "without a login"
     address = cfg["host"]
-    if cfg["host"] == DEFAULT_HOST:
+    if source == "default" and cfg["host"] == DEFAULT_HOST:
         while (address := private_broker_address(DEFAULT_HOST)) is None:
             print(f"[mqtt] {DEFAULT_HOST} is not on this network (or not a private address): "
                   f"not publishing; looking again in {RESOLVE_RETRY_S} s")
-            time.sleep(RESOLVE_RETRY_S)
+            for _ in range(RESOLVE_RETRY_S):           # the school may opt in meanwhile
+                time.sleep(1)
+                if _server_config_stamp() != stamp:
+                    _restart("the server changed the public broker settings")
     print(f"[mqtt] unit {unit} (sticker {unit[:5]}) -> {cfg['host']} ({address}):{cfg['port']} "
           f"{'TLS' if cfg['tls'] else 'plain'}, {login}, topics {base}/...")
     # A name that does not resolve yet (no network at boot) counts as public.
@@ -509,6 +565,41 @@ def main() -> int:
     pending = {"announce": False, "status": False}
     client.connect_async(address, cfg["port"], keepalive=KEEPALIVE_S)
     client.loop_start()                           # network in a background thread
+
+    sent = set()                                  # topics given a retained value: cleared on opt-out
+    publish_raw = client.publish
+
+    def publish(topic, payload, qos=0, retain=False):
+        if retain:
+            sent.add(topic)
+        return publish_raw(topic, payload, qos=qos, retain=retain)
+
+    client.publish = publish
+
+    def follow_server_settings():
+        """The school switched real-time data on or off (or the login changed)."""
+        nonlocal stamp
+        now = _server_config_stamp()
+        if now == stamp:
+            return
+        stamp = now
+        if source == "env":
+            return                                # a hand-set broker is not the server's to change
+        new = mqtt_server_config.load()
+        if source == "server" and not (new and new.get("public")):
+            # Opted out: the broker forgets this unit's values, then we leave.
+            if client.is_connected():
+                for topic, payload in clear_messages(sent | {f"{base}/online", f"{base}/info"}):
+                    try:
+                        publish_raw(topic, payload, qos=1, retain=True).wait_for_publish(5)
+                    except (RuntimeError, ValueError) as e:
+                        print(f"[mqtt] could not clear {topic}: {e}")
+                print(f"[mqtt] real-time data turned off: cleared {len(sent)} topics on {cfg['host']}")
+            else:
+                print("[mqtt] real-time data turned off while not connected: the broker keeps the last values")
+            client.disconnect()
+            client.loop_stop()
+        _restart("the server changed the public broker settings")
 
     last_seen, last_status, announced = None, 0.0, set()
     last_flower = None    # flower values last sent: a change goes out at once (a home lasts ~1.5 min)
@@ -553,6 +644,7 @@ def main() -> int:
                 client.publish(topic, payload, qos=0, retain=True)
             announce(t.rsplit("/", 1)[1] for t, _ in messages)
             last_seen = key
+        follow_server_settings()
         time.sleep(POLL_S)
 
 

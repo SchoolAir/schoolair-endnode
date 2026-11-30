@@ -12,8 +12,14 @@ The school portal's (schoolair.org/install) and the SchoolAir Installer's:
       "building": "Main Campus", "room": "Room 12",
       "wifi_name": "SchoolNet", "wifi_password": "...",
       "wifi_country": "ES", "hostname": "schoolair-26B18-40ed",
-      "environment": "indoor"
+      "environment": "indoor",
+      "mqtt_public": true
     }
+
+"mqtt_public" is the school's choice to share this unit's readings live on
+the public broker (real-time data); it goes to the server with the
+registration, which keeps it (switchable later in the admin page). Absent:
+the server's default, off.
 
 Any name starting with schoolair_config and ending .json is read: a browser
 saves a second download as "schoolair_config (1).json". The last three fields
@@ -117,6 +123,14 @@ def _environment(env, field: str):
     return env
 
 
+def _mqtt_public(value):
+    """The school's real-time data choice (the installer's checkbox): True,
+    False, or None when the card does not say (the server's default: off)."""
+    if value is None or isinstance(value, bool):
+        return value
+    raise Invalid("mqtt_public must be true or false")
+
+
 def validate(cfg) -> dict:
     """The config in a normalised form; raises Invalid. Never echoes secrets."""
     if isinstance(cfg, dict) and "version" not in cfg:
@@ -174,6 +188,9 @@ def validate_portal(cfg: dict) -> dict:
             "invite": key,
             "environment": _environment(cfg.get("environment"), "environment"),
         }
+        choice = _mqtt_public(cfg.get("mqtt_public"))
+        if choice is not None:
+            out["register"]["mqtt_public"] = choice
     return out
 
 
@@ -326,7 +343,8 @@ async def register(reg: dict) -> "tuple[bool, str]":
             continue
         ok, message = await backend.register_and_save(
             {"token": token, "nickname": reg["asset"], "site": reg["site"],
-             "environment": environment, "migrate": False},
+             "environment": environment, "migrate": False,
+             **({"mqtt_public": reg["mqtt_public"]} if "mqtt_public" in reg else {})},
             None, current_wifi or None, via="card")
         if ok:
             return True, ""
