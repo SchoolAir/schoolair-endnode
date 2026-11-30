@@ -53,8 +53,28 @@ def test_on_by_default_and_off_only_when_turned_off():
     assert mp.load_config({})["enabled"] is True
     for off in ("0", "false", "no", "off"):
         assert mp.load_config({"MQTT_ENABLED": off})["enabled"] is False
-    assert mp.load_config({})["ha"] is True
+    assert mp.load_config({})["ha"] is None                   # decided by the broker: broker_extras
     assert mp.load_config({"MQTT_HA_DISCOVERY": "0"})["ha"] is False
+
+
+def _resolves_to(*addrs):
+    return lambda host, port, type=None: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (a, 0)) for a in addrs]
+
+
+def test_public_broker_gets_no_wifi_name_and_no_home_assistant_discovery():
+    """mqtt.schoolair.org is anonymous-read: a school's Wi-Fi name would say where the unit is,
+    and its ACL only lets units write schoolair/v1/# (homeassistant/ would be dropped)."""
+    assert mp.broker_is_private("mqtt.schoolair.org", resolve=_resolves_to("34.1.2.3")) is False
+    assert mp.broker_is_private("cp-localmqtt.com", resolve=_resolves_to("192.168.6.47")) is True
+    assert mp.broker_is_private("localhost", resolve=_resolves_to("127.0.0.1")) is True
+    assert mp.broker_is_private("mixed", resolve=_resolves_to("192.168.1.2", "34.1.2.3")) is False
+    def unresolvable(*a, **k):
+        raise socket.gaierror("no network yet")
+    assert mp.broker_is_private("mqtt.schoolair.org", resolve=unresolvable) is False
+    assert mp.broker_extras(mp.load_config({}), private=False) == (False, False)
+    assert mp.broker_extras(mp.load_config({}), private=True) == (True, True)
+    assert mp.broker_extras(mp.load_config({"MQTT_HA_DISCOVERY": "1", "MQTT_SEND_SSID": "1"}), private=False) == (True, True)
+    assert mp.broker_extras(mp.load_config({"MQTT_HA_DISCOVERY": "0", "MQTT_SEND_SSID": "0"}), private=True) == (False, False)
 
 
 def test_config_from_env(tmp_path):

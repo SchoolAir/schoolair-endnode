@@ -28,7 +28,8 @@ Topics, under MQTT_TOPIC_PREFIX (default schoolair/v1/units) and the unit ID:
 
 Every minute, how the unit is doing:
 
-    .../{unit}/wifi_ssid      CP-IOT     the Wi-Fi network it is connected to
+    .../{unit}/wifi_ssid      CP-IOT     the Wi-Fi network it is connected to (only to a
+                                         broker on a private network: MQTT_SEND_SSID)
     .../{unit}/wifi_rssi      -48        Wi-Fi signal, dBm (above -67 is good)
     .../{unit}/uptime         86400      seconds since the Pi started
     .../{unit}/flower_height  64.1       flower units: the stem's height, mm
@@ -41,7 +42,9 @@ Every minute, how the unit is doing:
 
 And, for Home Assistant, a discovery message per value under
 homeassistant/sensor/schoolair_{unit}/.../config, so the unit appears there
-by itself with names and units (MQTT_HA_DISCOVERY=0 turns that off).
+by itself with names and units. Sent only to a broker on a private network
+(not to the public mqtt.schoolair.org, whose ACL would drop it);
+MQTT_HA_DISCOVERY=0/1 overrides.
 
 All are retained: the broker keeps the last value of each topic and hands it
 to a new subscriber at once, so an app shows a value as soon as it connects.
@@ -59,7 +62,8 @@ Settings, in the unit's .env (never in this repo):
     MQTT_USERNAME=...              optional: no username = no login, as
     MQTT_PASSWORD=...                the test broker allows
     MQTT_TOPIC_PREFIX=schoolair/v1/units
-    MQTT_HA_DISCOVERY=1            Home Assistant discovery messages (on)
+    MQTT_HA_DISCOVERY=1            Home Assistant discovery (default: on for a private broker only)
+    MQTT_SEND_SSID=1               publish the Wi-Fi name (default: private broker only)
     MQTT_HA_PREFIX=homeassistant
 """
 
@@ -151,7 +155,10 @@ def load_config(env: dict) -> dict:
         "username": env.get("MQTT_USERNAME", ""),
         "password": env.get("MQTT_PASSWORD", ""),
         "prefix":   env.get("MQTT_TOPIC_PREFIX", "schoolair/v1/units").rstrip("/"),
-        "ha":       on("MQTT_HA_DISCOVERY", "1"),
+        # None = decided by where the broker is (broker_extras): on for a
+        # broker on a private network, off for a public one.
+        "ha":       on("MQTT_HA_DISCOVERY") if env.get("MQTT_HA_DISCOVERY", "").strip() else None,
+        "ssid":     on("MQTT_SEND_SSID") if env.get("MQTT_SEND_SSID", "").strip() else None,
         "ha_prefix": env.get("MQTT_HA_PREFIX", "homeassistant").rstrip("/"),
     }
 
@@ -175,6 +182,29 @@ def private_broker_address(host: str, resolve=socket.getaddrinfo):
         if ip.is_private and not ip.is_loopback:
             return addr
     return None
+
+
+def broker_is_private(host: str, resolve=socket.getaddrinfo) -> bool:
+    """Is the broker inside this network (a private address, or this Pi itself)?
+    A name that does not resolve counts as public: the safe side."""
+    try:
+        infos = resolve(host, None, type=socket.SOCK_STREAM)
+    except (OSError, UnicodeError):
+        return False
+    return bool(infos) and all(ipaddress.ip_address(i[4][0]).is_private for i in infos)
+
+
+def broker_extras(cfg: dict, private: bool) -> tuple:
+    """(Home Assistant discovery?, send the Wi-Fi name?) for this broker.
+
+    On a broker inside the school's or home's own network both are useful.
+    On a public broker (mqtt.schoolair.org, anonymous read) the Wi-Fi name
+    would tell anyone where a unit is, and the broker's ACL only lets units
+    write schoolair/v1/#, so discovery under homeassistant/ would be dropped.
+    MQTT_HA_DISCOVERY / MQTT_SEND_SSID in .env override either way."""
+    ha = private if cfg.get("ha") is None else cfg["ha"]
+    ssid = private if cfg.get("ssid") is None else cfg["ssid"]
+    return ha, ssid
 
 
 def _number(value):
@@ -448,6 +478,11 @@ def main() -> int:
             time.sleep(RESOLVE_RETRY_S)
     print(f"[mqtt] unit {unit} (sticker {unit[:5]}) -> {cfg['host']} ({address}):{cfg['port']} "
           f"{'TLS' if cfg['tls'] else 'plain'}, {login}, topics {base}/...")
+    # A name that does not resolve yet (no network at boot) counts as public.
+    private = broker_is_private(address)
+    cfg["ha"], send_ssid = broker_extras(cfg, private)
+    print(f"[mqtt] {'private' if private else 'public'} broker: Home Assistant discovery "
+          f"{'on' if cfg['ha'] else 'off'}, Wi-Fi name {'sent' if send_ssid else 'not sent'}")
 
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"schoolair-{unit}")
     if cfg["username"]:
@@ -494,7 +529,7 @@ def main() -> int:
         if connected and (pending["status"] or time.monotonic() - last_status >= STATUS_EVERY_S):
             pending["status"] = False
             flower = flower_status() if os.path.exists(FLOWER_MARKER) else {}
-            values = status_values(ssid=wifi_ssid(), flower=flower)
+            values = status_values(ssid=wifi_ssid() if send_ssid else None, flower=flower)
             for topic, payload in status_messages(values, base):
                 client.publish(topic, payload, qos=0, retain=True)
             announce(values)
