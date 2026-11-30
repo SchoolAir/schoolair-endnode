@@ -30,7 +30,9 @@ Every minute, how the unit is doing:
     .../{unit}/wifi_rssi      -48        Wi-Fi signal, dBm (above -67 is good)
     .../{unit}/uptime         86400      seconds since the Pi started
     .../{unit}/flower_height  64.1       flower units: the stem's height, mm
-    .../{unit}/flower_state   known      flower units: known / unknown (homes next)
+    .../{unit}/flower_state   known      flower units: known / unknown (homes next) /
+                                         moving, or stopped / failed when the flower
+                                         service is not running (then no activity)
     .../{unit}/flower_activity homing    flower units: what it is doing right now (homing,
                                          nod, status nod, shiver, bounce, moving); empty
                                          while it stands still. Sent as soon as it changes.
@@ -255,11 +257,33 @@ def _read(path):
         return ""
 
 
-def flower_status(path: str = FLOWER_CAL) -> dict:
+FLOWER_SERVICE = "schoolair-flower.service"
+# systemctl is-active answers -> what flower_state says instead of the file.
+# Anything else (active, activating, reloading, unknown, no systemctl) leaves
+# today's reading of calibration.json in charge.
+_SERVICE_DOWN = {"inactive": "stopped", "deactivating": "stopped", "failed": "failed"}
+
+
+def flower_service_state():
+    """systemctl's one-word answer for the flower service, or None if unknown."""
+    try:
+        out = subprocess.run(["systemctl", "is-active", FLOWER_SERVICE],
+                             capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.stdout.strip() or None
+
+
+def flower_status(path: str = FLOWER_CAL, service=flower_service_state) -> dict:
     """The stem's height, whether the flower knows it, and what it is doing
     right now, from the flower service's calibration.json (rewritten on every
     move). The flower writes "activity" only while it moves; "" then means it
-    stands still, and an empty retained payload clears the topic."""
+    stands still, and an empty retained payload clears the topic.
+
+    calibration.json only says where the stem is, not whether anything is
+    driving it: when the flower service is stopped or has failed, flower_state
+    says so ("stopped" / "failed") instead, and there is no activity. The
+    height is still sent, so you can see where it was parked."""
     try:
         with open(path) as f:
             cal = json.load(f)
@@ -273,6 +297,9 @@ def flower_status(path: str = FLOWER_CAL) -> dict:
     if out:
         activity = cal.get("activity")
         out["flower_activity"] = activity if isinstance(activity, str) else ""
+        down = _SERVICE_DOWN.get(service() if callable(service) else service)
+        if down:
+            out["flower_state"], out["flower_activity"] = down, ""
     return out
 
 

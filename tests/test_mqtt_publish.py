@@ -356,22 +356,53 @@ def test_wifi_name_from_nmcli():
 def test_flower_height_only_when_the_flower_knows_it(tmp_path):
     cal = tmp_path / "calibration.json"
     cal.write_text(json.dumps({"current_position_mm": 64.123, "position_state": "known"}))
-    assert mp.flower_status(str(cal)) == {"flower_state": "known", "flower_height": 64.1, "flower_activity": ""}
+    assert mp.flower_status(str(cal), service="active") == {"flower_state": "known", "flower_height": 64.1, "flower_activity": ""}
     cal.write_text(json.dumps({"current_position_mm": None, "position_state": "unknown"}))
-    assert mp.flower_status(str(cal)) == {"flower_state": "unknown", "flower_activity": ""}
+    assert mp.flower_status(str(cal), service="active") == {"flower_state": "unknown", "flower_activity": ""}
     cal.write_text("{broken")
-    assert mp.flower_status(str(cal)) == {}
+    assert mp.flower_status(str(cal), service="active") == {}
 
 
 def test_flower_activity_while_it_moves(tmp_path):
     """Flower-End-node PR #7: "activity" is in calibration.json only while it moves."""
     cal = tmp_path / "calibration.json"
     cal.write_text(json.dumps({"current_position_mm": 20.0, "position_state": "moving", "activity": "homing"}))
-    assert mp.flower_status(str(cal)) == {"flower_state": "moving", "flower_activity": "homing"}
-    msgs = dict(mp.status_messages(mp.flower_status(str(cal)), "b"))
+    assert mp.flower_status(str(cal), service="active") == {"flower_state": "moving", "flower_activity": "homing"}
+    msgs = dict(mp.status_messages(mp.flower_status(str(cal), service="active"), "b"))
     assert msgs == {"b/flower_state": "moving", "b/flower_activity": "homing"}
     cal.write_text(json.dumps({"current_position_mm": 69.0, "position_state": "known"}))
-    assert dict(mp.status_messages(mp.flower_status(str(cal)), "b"))["b/flower_activity"] == ""   # clears the retained value
+    assert dict(mp.status_messages(mp.flower_status(str(cal), service="active"), "b"))["b/flower_activity"] == ""   # clears the retained value
+
+
+@pytest.mark.parametrize("answer, state", [("inactive", "stopped"), ("deactivating", "stopped"), ("failed", "failed")])
+def test_flower_state_says_when_the_flower_service_is_not_running(tmp_path, answer, state):
+    """calibration.json still says "known" when the service is stopped; the topic must not."""
+    cal = tmp_path / "calibration.json"
+    cal.write_text(json.dumps({"current_position_mm": 7.5, "position_state": "known"}))
+    assert mp.flower_status(str(cal), service=answer) == {"flower_state": state, "flower_height": 7.5, "flower_activity": ""}
+    cal.write_text(json.dumps({"current_position_mm": 20.0, "position_state": "moving", "activity": "homing"}))
+    assert mp.flower_status(str(cal), service=lambda: answer) == {"flower_state": state, "flower_activity": ""}
+
+
+@pytest.mark.parametrize("answer", ["active", "activating", "reloading", "unknown", None])
+def test_flower_state_from_the_file_while_the_service_runs_or_is_unknown(tmp_path, answer):
+    cal = tmp_path / "calibration.json"
+    cal.write_text(json.dumps({"current_position_mm": 7.5, "position_state": "known"}))
+    assert mp.flower_status(str(cal), service=answer)["flower_state"] == "known"
+
+
+def test_flower_service_state_asks_systemctl(monkeypatch):
+    calls = []
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 3, stdout="inactive\n", stderr="")
+    monkeypatch.setattr(mp.subprocess, "run", fake_run)
+    assert mp.flower_service_state() == "inactive"
+    assert calls == [["systemctl", "is-active", "schoolair-flower.service"]]
+    def no_systemctl(cmd, **kw):
+        raise FileNotFoundError(cmd[0])
+    monkeypatch.setattr(mp.subprocess, "run", no_systemctl)
+    assert mp.flower_service_state() is None
 
 
 def test_flower_change_sends_only_what_changed():
