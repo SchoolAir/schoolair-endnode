@@ -199,14 +199,16 @@ def choose_broker(cfg: dict, env: dict, server) -> tuple:
     source "env":     a broker set by hand in .env (MQTT_HOST): a school's or
                       home's own broker, or the test broker. Always wins.
     source "server":  the public broker, because the school opted in to
-                      real-time data (mqtt_server_config: the server's reply).
+                      real-time data (mqtt_server_config: the first public
+                      entry of the server's broker list, with its topic prefix).
     source "default": the in-house test broker, only where it resolves to a
                       private address (private_broker_address)."""
     if env.get("MQTT_HOST", "").strip():
         return cfg, "env"
     if server and server.get("public"):
         return {**cfg, "host": server["host"], "port": server["port"], "tls": server["tls"],
-                "username": server["username"], "password": server["password"]}, "server"
+                "username": server["username"], "password": server["password"],
+                "prefix": server.get("prefix") or cfg["prefix"]}, "server"
     return cfg, "default"
 
 

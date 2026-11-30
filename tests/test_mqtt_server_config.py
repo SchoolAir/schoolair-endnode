@@ -2,8 +2,10 @@
 
 The public broker settings the server gives a unit (mqtt_server_config.py)
 and how the publisher picks its broker from them (mqtt_publish.choose_broker).
-A school's real-time data choice: a reply without "mqtt" changes nothing, only
-an explicit public:false turns it off, and a broker set by hand still wins.
+A school's real-time data choice comes as the server's broker list
+(schoolair-server src/utils/mqttConfig.ts): a reply without "mqtt" changes
+nothing, a list without a public entry turns it off, and a broker set by hand
+still wins.
 """
 
 import json
@@ -17,8 +19,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import mqtt_publish as mp  # noqa: E402
 import mqtt_server_config as msc  # noqa: E402
 
+PUBLIC = {"id": "b1", "name": "SchoolAir public", "host": "mqtt.schoolair.org", "port": 8883,
+          "tls": True, "lan_only": False, "username": "X76VJRCCFP",
+          "password": "U4WvZ1jpeDXGcUNpb4U_-vrS", "topic_prefix": "schoolair/v1/units"}
+LAN = {**PUBLIC, "id": "b0", "name": "Can Picard", "host": "cp-localmqtt.com", "port": 1883,
+       "tls": False, "lan_only": True, "username": None, "password": None}
+REPLY_ON = {"mqtt": {"brokers": [PUBLIC]}}
 ON = {"public": True, "host": "mqtt.schoolair.org", "port": 8883, "tls": True,
-      "username": "X76VJRCCFP", "password": "U4WvZ1jpeDXGcUNpb4U_-vrS"}
+      "username": "X76VJRCCFP", "password": "U4WvZ1jpeDXGcUNpb4U_-vrS",
+      "prefix": "schoolair/v1/units"}                 # the unit's saved form
+OFF = {"public": False}
 
 
 def test_never_heard_means_off(tmp_path):
@@ -27,43 +37,71 @@ def test_never_heard_means_off(tmp_path):
 
 def test_saves_the_block_owner_only_and_only_when_it_changed(tmp_path, capsys):
     path = str(tmp_path / "config" / "mqtt-server.json")
-    assert msc.save_from_reply({"mqtt": ON}, path) is True
+    assert msc.save_from_reply(REPLY_ON, path) is True
     assert msc.load(path) == ON
     assert stat.S_IMODE(os.stat(path).st_mode) == 0o600          # holds the unit's password
     assert "public broker ON: mqtt.schoolair.org" in capsys.readouterr().out
     assert "U4Wv" not in capsys.readouterr().out
-    assert msc.save_from_reply({"mqtt": dict(ON)}, path) is False   # same again: no SD write
+    assert msc.save_from_reply({"mqtt": {"brokers": [dict(PUBLIC)]}}, path) is False   # same again: no SD write
 
 
 def test_a_reply_without_mqtt_is_no_news(tmp_path):
     path = str(tmp_path / "mqtt-server.json")
-    msc.save_from_reply({"mqtt": ON}, path)
+    msc.save_from_reply(REPLY_ON, path)
     for reply in ({}, {"criteria": []}, None, "x"):
         assert msc.save_from_reply(reply, path) is False
     assert msc.load(path) == ON
 
 
-def test_only_an_explicit_false_turns_it_off(tmp_path):
+def test_an_empty_list_turns_it_off(tmp_path):
     path = str(tmp_path / "mqtt-server.json")
-    msc.save_from_reply({"mqtt": ON}, path)
-    assert msc.save_from_reply({"mqtt": {"public": False}}, path) is True
-    assert msc.load(path) == {"public": False}
+    msc.save_from_reply(REPLY_ON, path)
+    assert msc.save_from_reply({"mqtt": {"brokers": []}}, path) is True
+    assert msc.load(path) == OFF
 
 
-def test_unusable_blocks_are_ignored(tmp_path, capsys):
+def test_a_list_without_a_public_entry_is_off():
+    no_public = [
+        [LAN],                                                    # LAN only
+        [{**PUBLIC, "lan_only": True}],
+        [{k: v for k, v in PUBLIC.items() if k != "lan_only"}],   # not said: not public
+        [{**PUBLIC, "host": "192.168.6.47"}], [{**PUBLIC, "host": "10.0.0.2"}],
+        [{**PUBLIC, "host": "127.0.0.1"}], [{**PUBLIC, "host": "homeassistant.local"}],
+        [{**PUBLIC, "host": "mosquitto"}], [{**PUBLIC, "host": ""}], [{**PUBLIC, "host": None}],
+        [{**PUBLIC, "password": None}], [{**PUBLIC, "username": ""}],   # no login
+        [{**PUBLIC, "port": 0}], [{**PUBLIC, "port": "8883"}], [{**PUBLIC, "port": True}],
+        [None, "x", 3],
+        [LAN] * 5 + [PUBLIC],                                     # the server sends at most 5
+    ]
+    for brokers in no_public:
+        assert msc.from_reply({"brokers": brokers}) == OFF, brokers
+
+
+def test_first_public_entry_wins():
+    other = {**PUBLIC, "host": "mqtt.example.org", "username": "u", "password": "p"}
+    assert msc.from_reply({"brokers": [LAN, PUBLIC, other]}) == ON
+    assert msc.from_reply({"brokers": [LAN, {**PUBLIC, "password": None}, other]})["host"] == "mqtt.example.org"
+
+
+def test_topic_prefix_is_kept_only_when_safe():
+    for bad in (None, "", "/", "schoolair/#", "a/+/b", 7):
+        assert "prefix" not in msc.from_reply({"brokers": [{**PUBLIC, "topic_prefix": bad}]}), bad
+    assert msc.from_reply({"brokers": [{**PUBLIC, "topic_prefix": "/x/y/"}]})["prefix"] == "x/y"
+
+
+def test_unusable_fields_are_ignored(tmp_path, capsys):
     path = str(tmp_path / "mqtt-server.json")
-    msc.save_from_reply({"mqtt": ON}, path)
-    bad = [None, [], {}, {"public": "yes"}, {**ON, "password": ""}, {**ON, "host": None},
-           {**ON, "port": 0}, {**ON, "port": "8883"}, {**ON, "port": True}, {k: v for k, v in ON.items() if k != "username"}]
-    for block in bad:
-        assert msc.save_from_reply({"mqtt": block}, path) is False, block
+    msc.save_from_reply(REPLY_ON, path)
+    for field in (None, [], {}, {"brokers": None}, {"brokers": {}}, {"public": True, "host": "x.org"}):
+        assert msc.save_from_reply({"mqtt": field}, path) is False, field
     assert msc.load(path) == ON
-    assert "not usable" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "not usable" in out and "U4Wv" not in out
 
 
-def test_defaults_port_8883_and_tls(tmp_path):
-    block = {k: v for k, v in ON.items() if k not in ("port", "tls")}
-    assert msc.normalise(block) == ON
+def test_defaults_port_8883_and_tls():
+    entry = {k: v for k, v in PUBLIC.items() if k not in ("port", "tls")}
+    assert msc.from_reply({"brokers": [entry]}) == ON
 
 
 # ── which broker ──────────────────────────────────────────────────────────────
@@ -73,10 +111,14 @@ def test_opted_in_school_uses_the_public_broker_with_its_login():
     assert source == "server"
     assert (cfg["host"], cfg["port"], cfg["tls"], cfg["username"], cfg["password"]) == \
         ("mqtt.schoolair.org", 8883, True, "X76VJRCCFP", "U4WvZ1jpeDXGcUNpb4U_-vrS")
+    cfg, _ = mp.choose_broker(mp.load_config({}), {}, {**ON, "prefix": "test/units"})
+    assert cfg["prefix"] == "test/units"
+    cfg, _ = mp.choose_broker(mp.load_config({}), {}, {k: v for k, v in ON.items() if k != "prefix"})
+    assert cfg["prefix"] == "schoolair/v1/units"
 
 
 def test_not_opted_in_or_never_heard_keeps_the_in_house_default():
-    for server in (None, {"public": False}):
+    for server in (None, OFF):
         cfg, source = mp.choose_broker(mp.load_config({}), {}, server)
         assert source == "default" and cfg["host"] == mp.DEFAULT_HOST
 
@@ -101,12 +143,18 @@ async def test_upload_reply_saves_the_school_choice(tmp_path, monkeypatch):
     monkeypatch.setattr(msc, "PATH", path)
     monkeypatch.setattr(msc.save_from_reply, "__defaults__", (path,))
     with patch("jobs.ingest._drain_alerts", new_callable=AsyncMock):
-        await ingest._handle_response({"mqtt": ON})
+        await ingest._handle_response(REPLY_ON)
         assert msc.load(path) == ON
         await ingest._handle_response({})                        # no news
         assert msc.load(path) == ON
-        await ingest._handle_response({"mqtt": {"public": False}})
-    assert json.loads(Path(path).read_text()) == {"public": False}
+        await ingest._handle_response({"mqtt": {"brokers": []}})
+    assert json.loads(Path(path).read_text()) == OFF
+
+
+def test_unit_id_matches_the_server():
+    """schoolair-server publicId() gives these for the same serials (checked 2026-12-01)."""
+    assert [mp.public_id(s) for s in ("1234", "10000000abcdef01", " 10000000ABCDEF01 ", "00000000deadbeef")] == \
+        ["0EP6EGGPYF", "G1VCWBZVMG", "G1VCWBZVMG", "MZR8MGWJEZ"]
 
 
 async def test_registration_sends_the_card_choice(monkeypatch, tmp_path):
