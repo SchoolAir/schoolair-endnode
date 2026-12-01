@@ -65,9 +65,10 @@ ok "SQLite queue cleared"
 # must be unique per clone. Delete it so each clone generates its own.
 rm -f "${SCHOOLAIR_DIR}/config/settings.json"
 ok "config/settings.json removed (clone will generate unique drain jitter)"
-# criteria.json is pushed by the server on first ingest; don't bake in stale thresholds.
+# criteria.json held alert thresholds from the old server; units no longer use
+# it (2.3.38). Removed so an image made from an older unit doesn't carry it.
 rm -f "${SCHOOLAIR_DIR}/config/criteria.json"
-ok "config/criteria.json removed (will be fetched from server after registration)"
+ok "config/criteria.json removed (no longer used)"
 # wifi_state.json tracks WiFi push credential_ids and pending acks.
 rm -f "${SCHOOLAIR_DIR}/config/wifi_state.json"
 ok "config/wifi_state.json removed (WiFi push state cleared)"

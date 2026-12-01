@@ -133,7 +133,6 @@ async def test_uploads_in_demo_say_data_mode_demo(tmp_path):
     ingest._demo = DemoSwitch({"sample_seconds": 3, "max_minutes": 120}, path=str(f))
     ingest._samples, ingest._demo_in_window = [], False
     with patch("jobs.ingest.read_sensor", return_value={"sen6x": {"co2": 500}}), \
-         patch("jobs.ingest.load_criteria", return_value=[]), \
          patch("jobs.ingest.state"):
         await ingest._run_read({}, [])
         assert ingest._pending_live["data"]["mode"] == "demo"
@@ -148,7 +147,6 @@ async def test_a_demo_anywhere_in_the_interval_labels_its_upload(tmp_path):
     ingest._demo = DemoSwitch({"sample_seconds": 3, "max_minutes": 120}, path=str(f))
     ingest._samples, ingest._demo_in_window = [], False
     with patch("jobs.ingest.read_sensor", return_value={"sen6x": {"co2": 500}}), \
-         patch("jobs.ingest.load_criteria", return_value=[]), \
          patch("jobs.ingest.state"):
         await ingest._take_sample([])                      # a demo sample mid-interval
         f.unlink()

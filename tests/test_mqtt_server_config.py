@@ -13,7 +13,6 @@ import os
 import stat
 import sys
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import mqtt_publish as mp  # noqa: E402
@@ -142,12 +141,11 @@ async def test_upload_reply_saves_the_school_choice(tmp_path, monkeypatch):
     path = str(tmp_path / "mqtt-server.json")
     monkeypatch.setattr(msc, "PATH", path)
     monkeypatch.setattr(msc.save_from_reply, "__defaults__", (path,))
-    with patch("jobs.ingest._drain_alerts", new_callable=AsyncMock):
-        await ingest._handle_response(REPLY_ON)
-        assert msc.load(path) == ON
-        await ingest._handle_response({})                        # no news
-        assert msc.load(path) == ON
-        await ingest._handle_response({"mqtt": {"brokers": []}})
+    await ingest._handle_response(REPLY_ON)
+    assert msc.load(path) == ON
+    await ingest._handle_response({})                            # no news
+    assert msc.load(path) == ON
+    await ingest._handle_response({"mqtt": {"brokers": []}})
     assert json.loads(Path(path).read_text()) == OFF
 
 

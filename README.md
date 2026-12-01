@@ -1,7 +1,8 @@
 # schoolair-pi
 
 Raspberry Pi gateway for the SchoolAir platform. Handles device registration,
-sensor reading, data ingestion to the central server, and local alert detection.
+sensor reading and data ingestion to the central server. Alerts are decided
+server side from the uploaded readings (the unit raised its own until 2.3.38).
 
 ---
 
@@ -297,9 +298,7 @@ only when its pin changed. Both first wait for any move in progress to finish
   the active window, 15 min outside it) the mean of that interval's samples
   becomes one reading, which is uploaded at once or kept in SQLite and drained
   to the server in batches. SEN6x "no valid value" codes (CO2 32766/32767,
-  PM 6553.5, …) are recorded as `null` and left out of the mean. When a reading breaches a threshold it launches
-  a shared two-stage verification task (see below) to distinguish spikes from
-  real events before sending an alert.
+  PM 6553.5, …) are recorded as `null` and left out of the mean.
 
 - **Microdot server** — lightweight local web server (port 8080). Serves the
   real-time dashboard at `/` and pushes live sensor state over WebSocket at
@@ -311,55 +310,7 @@ The ingest loop is RAM-first: up to 500 readings are held in memory. SQLite is
 only written when the server is unreachable **and** the RAM buffer is full. On
 reconnect the next drain sends both the SQLite backlog and the current RAM
 buffer in a single batch. On clean shutdown (`systemctl stop`, `sudo reboot`)
-both in-memory buffers (measurements and alerts) are flushed to SQLite before
-exit.
-
-### Alert verification
-
-When a reading breaches a threshold the ingest loop launches a single background
-task that covers **all** metrics that breached in that same read. A shared sensor
-read is taken once per timing point, with each metric evaluated against that
-single reading — if both CO2 and temperature are high at the same time, the four
-verification reads are taken once total, not once per metric.
-
-**Timing:**
-
-```
-T        Original breach reading (already in buffer)
-T+10s    Stage 1 read 1
-T+30s    Stage 1 read 2       ← stage 1 complete
-T+1m     Stage 2 read 1
-T+2m     Stage 2 read 2       ← stage 2 complete (~2 min total)
-```
-
-**Severity scoring (integer 0–7):**
-
-The `severity` field on the original reading at T encodes how many timing points
-confirmed the breach. It is set to 0 on every reading and updated when the
-verification task completes.
-
-| Points | Condition |
-|--------|-----------|
-| +1 | Stage 1 task launched (always — baseline for any breach event) |
-| +1 | T+10s: any breaching metric still near/above its threshold |
-| +1 | T+30s: any breaching metric still near/above its threshold |
-| +2 | T+1m: any breaching metric still near/above its threshold |
-| +2 | T+2m: any breaching metric still near/above its threshold |
-
-Maximum is 7 (all timing points confirmed). `severity >= 4` means at least one
-stage-2 read confirmed the breach — an alert is sent immediately per metric.
-
-**Outcomes and what reaches the server:**
-
-| Severity | Interpretation | Readings sent |
-|----------|----------------|---------------|
-| 0 | No breach | Original reading |
-| 1 | Fluke — stage 1 fired, both reads clear | Original reading with severity=1; verification reads dropped |
-| 2–3 | Momentary — stage 1 confirmed, stage 2 clear | Original reading with severity; T+1m reading added to buffer to show recovery; other verification reads dropped |
-| ≥4 | Persistent — stage 2 confirmed | Original reading with severity; per-metric alerts sent; all verification reads dropped |
-
-The original reading is never modified beyond having its `severity` field set.
-The raw sensor values at T are always preserved exactly as measured.
+the unsent reading is flushed to SQLite before exit.
 
 ### Drain timing
 
@@ -613,8 +564,6 @@ See `.env.example` for the full list. Key ones:
 | `MOCK_SENSOR_SCRIPT`  | `./read-sensor.sh`        | Sensor script; replace with `./scripts/mock-sensor.sh` for development |
 | `DEVICE_NICKNAME`     | (hostname)                | Display name shown on the dashboard |
 | `PORT`                | `8080`                    | Local Microdot server port |
-| `ALERT_NEAR_PCT`      | `10`                      | How close to a threshold counts as "near" during verification (%) |
-| `ALERT_COOLDOWN_HOURS`| `1`                       | Minimum hours between alerts for the same metric |
 | `BUFFER_CAPACITY`     | `500`                     | RAM buffer size (readings) before SQLite overflow |
 | `LATEST_READING_FILE` | `/run/schoolair/latest.json` | Where each new reading is published for other local services (see below) |
 
@@ -643,12 +592,10 @@ See `tests/README.md` for a breakdown by module.
 ```
 schoolair-pi/
 ├── config/
-│   ├── criteria.json          Alert thresholds — written by the server on first
-│   │                          successful drain; persisted across restarts
 │   └── settings.json          Active window configuration
 │
 ├── db/
-│   └── queue.py               SQLite offline buffer — measurements and alerts
+│   └── queue.py               SQLite offline buffer for readings
 │
 ├── deploy/
 │   ├── sen6x.service          SEN6x one-shot initialisation service
@@ -668,8 +615,7 @@ schoolair-pi/
 │
 ├── jobs/
 │   ├── aggregate.py           Hourly folding of old readings to reduce DB size
-│   └── ingest.py              Read loop, drain loop, shared alert verification,
-│                              severity scoring
+│   └── ingest.py              Read loop, sampling, upload and backlog drain
 │
 ├── registration_wizard/
 │   ├── launcher.sh            Boot-time decision: start wizard or not

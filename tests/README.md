@@ -1,3 +1,6 @@
+> Partly out of date: several sections describe functions that no longer
+> exist. The firmware document (docs/) is to replace it.
+
 # Automated Test Suite
 
 103 tests across 7 modules. All tests are laptop-safe except one hardware test
@@ -31,9 +34,9 @@ All tests are async-aware via `asyncio_mode = "auto"` (set in `pyproject.toml`).
 
 | File | Tests | Hardware | Covers |
 |---|---|---|---|
-| `db/test_queue.py` | 18 | — | SQLite measurements + alerts queue |
+| `db/test_queue.py` | 18 | — | SQLite measurements queue |
 | `jobs/test_aggregate.py` | 5 | — | Hourly aggregation of old rows |
-| `jobs/test_ingest.py` | 46 | — | Scheduling, clock-boundary sleep, breach detection, alert buffer, drain, read-triggered drain, window transitions |
+| `jobs/test_ingest.py` | 46 | — | Scheduling, clock-boundary sleep, drain, read-triggered drain, window transitions |
 | `registration_wizard/test_wizard.py` | 7 | — | Token detection, idle watchdog exits |
 | `services/test_sensor.py` | 16 | 1 | Sensor data parsing + subprocess call |
 | `test_main.py` | 4 | — | SIGTERM flush of both buffers to SQLite |
@@ -44,7 +47,7 @@ All tests are async-aware via `asyncio_mode = "auto"` (set in `pyproject.toml`).
 
 ## `db/test_queue.py` — SQLite queue (18 tests)
 
-Tests the two-table SQLite queue (`measurements_queue` and `alerts_queue`) that
+Tests the SQLite queue (`measurements_queue`) that
 serves as the offline buffer when the server is unreachable. Every test runs
 against a fresh in-memory-backed DB via the `tmp_db` fixture.
 
@@ -67,13 +70,6 @@ against a fresh in-memory-backed DB via the `tmp_db` fixture.
 - `test_trim_aggregated_only_removes_aggregated_rows` — trimming the queue cap only removes aggregated rows; raw rows survive
 - `test_trim_aggregated_zero_count_is_noop` — trim with `count=0` returns 0 and deletes nothing
 
-**Alerts queue**
-- `test_enqueue_alert_and_get_pending_alerts` — alert stored and retrieved correctly
-- `test_alerts_returned_in_insertion_order` — FIFO ordering preserved
-- `test_set_alert_status_many` — alert marked `"sending"` is excluded from pending
-- `test_remove_alerts` — sent alert deleted
-- `test_alert_init_resets_sending_to_pending` — same crash-recovery guarantee as the measurements queue
-
 ---
 
 ## `jobs/test_aggregate.py` — Hourly aggregation (5 tests)
@@ -91,7 +87,7 @@ into one hourly mean row per hour bucket.
 
 ## `jobs/test_ingest.py` — Ingest pipeline (43 tests)
 
-The largest module. Covers scheduling, breach detection, alert buffering, the
+The largest module. Covers scheduling, the
 `trigger_drain` event mechanism, the no-token drain guard, the nested-data
 buffer correction on transient spikes, and the read-triggered drain logic.
 
@@ -115,14 +111,6 @@ buffer correction on transient spikes, and the read-triggered drain logic.
 - `test_validate_rejects_non_quarter_hour_end` — end minute not in `:00/:15/:30/:45` is rejected
 - `test_validate_accepts_quarter_hour_boundaries` — valid boundary combinations pass without error
 
-**Breach detection** (12 tests)
-- `_breached` (6 tests): `"above"` condition is `value > threshold` (exclusive at the line); `"below"` is `value < threshold` (exclusive); both return `False` at exactly the threshold
-- `_near_or_breached` (6 tests): verifies the near-zone margin (default 10% of threshold) is applied correctly for both conditions — values inside the margin return `True`, values outside return `False`
-
-**Alert buffer** (2 tests)
-- `test_buffer_alert_appends_to_in_memory_buffer` — alert goes into `_alert_buffer`; SQLite untouched
-- `test_buffer_alert_flushes_to_sqlite_at_capacity` — when the in-memory buffer hits `ALERT_BUFFER_CAPACITY`, all alerts are flushed to SQLite and the buffer is cleared
-
 **`trigger_drain` event** (2 tests)
 - `test_trigger_drain_noop_before_event_created` — calling before the drain loop starts (`_drain_trigger is None`) must not raise
 - `test_trigger_drain_sets_event` — after the event is created, `trigger_drain()` sets it so the drain loop wakes early
@@ -131,17 +119,12 @@ buffer correction on transient spikes, and the read-triggered drain logic.
 - `test_run_drain_holds_buffer_in_memory_when_no_token` — when `AUTH_TOKEN` is absent and the buffer is below capacity, readings stay in memory and SQLite is not written
 - `test_run_drain_flushes_to_sqlite_when_full_and_no_token` — when buffer is at capacity with no token, readings spill to SQLite and the buffer is cleared
 
-**Buffer correction on transient spike** (2 tests)
-- `test_do_verify_patches_nested_data_on_transient_spike` — full async test of `_do_verify`: Stage 1 reads return a value well below threshold, so the breach entry's nested data dict is rewritten with the Stage 1 average; the sensor sub-dict key is preserved and the metric is not flattened to the top level
-- `test_buffer_correction_preserves_nested_shape` — unit test of the dict-rewriting logic alone: spread operator rebuild preserves all other fields in the sensor dict and at the top level
-
 **Read-triggered drain** (4 async tests + 5 unit tests + 1 async integration test)
 
 The drain criterion is: "would skipping this read cause the drain interval to be crossed?" — i.e. fire when `elapsed >= drain_interval − read_interval`. This ensures the drain always happens *within* the configured interval (25–30 min active, 105–120 min idle), not up to one read interval late.
 
 - `test_run_read_triggers_drain_when_interval_elapsed` — a standard read calls `trigger_drain` once the drain deadline has passed
 - `test_run_read_does_not_trigger_drain_before_interval` — drain is not triggered when the deadline has not yet been reached
-- `test_run_read_does_not_trigger_drain_during_verification` — `_verifying` is non-empty during alert checks; drain trigger is suppressed to avoid interrupting a verification sequence
 - `test_run_read_does_not_trigger_drain_on_sensor_error` — a failed sensor read returns early; nothing is buffered and drain is not triggered
 - `test_should_drain_false_when_never_drained` — `_should_drain` returns `False` at startup (`_last_drained_at is None`); the initial drain in `_drain_loop` handles startup
 - `test_should_drain_true_after_interval_elapsed` — returns `True` once well past the drain deadline
@@ -203,13 +186,11 @@ Tests `extract_metric()` and `read_sensor()` from `services/sensor.py`.
 ## `test_main.py` — SIGTERM handler (4 async tests)
 
 Tests `_graceful_shutdown()` in `main.py`, which is called on SIGTERM
-(`systemctl stop`, `sudo reboot`, `sudo poweroff`). It must flush both
-in-memory buffers to SQLite before cancelling asyncio tasks, so readings and
-alerts are not lost on a clean shutdown.
+(`systemctl stop`, `sudo reboot`, `sudo poweroff`). It must flush the
+unsent reading to SQLite before cancelling asyncio tasks, so it is not lost
+on a clean shutdown.
 
 - `test_graceful_shutdown_flushes_measurement_buffer` — one reading in `_buffer` → ends up in `measurements_queue`, buffer cleared
-- `test_graceful_shutdown_flushes_alert_buffer` — one alert in `_alert_buffer` → ends up in `alerts_queue`, buffer cleared
-- `test_graceful_shutdown_flushes_both_buffers` — one of each → both queues have one row, both buffers empty
 - `test_graceful_shutdown_empty_buffers_is_noop` — called with both buffers empty → no rows written, no error
 
 ---

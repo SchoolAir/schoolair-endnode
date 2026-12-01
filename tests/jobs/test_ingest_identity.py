@@ -18,11 +18,9 @@ import jobs.ingest as ingest
 def unlocked():
     ingest._identity_locked = False
     ingest._pending_live = None
-    ingest._alert_buffer.clear()
     yield
     ingest._identity_locked = False
     ingest._pending_live = None
-    ingest._alert_buffer.clear()
 
 
 @pytest.fixture
@@ -42,18 +40,6 @@ async def test_locked_try_post_contacts_nothing(locked):
     with patch("httpx.AsyncClient") as client:
         assert await ingest._try_post([{"x": 1}], 0) is None
     client.assert_not_called()
-
-
-async def test_locked_alert_is_buffered_not_sent(locked):
-    criterion = {"threshold": 10, "condition": "above", "severity": 2}
-    entry = {"data": {}, "recorded_at": "2026-09-25T10:00:00+00:00"}
-    with patch("httpx.AsyncClient") as client, \
-         patch("jobs.ingest.extract_metric", return_value=50.0):
-        await ingest._send_or_queue_alert("pm25", criterion, entry,
-                                          ingest.datetime.now(ingest.timezone.utc),
-                                          {}, {}, {}, None)
-    client.assert_not_called()
-    assert len(ingest._alert_buffer) == 1
 
 
 async def test_locked_upload_loop_keeps_reading_in_sqlite(locked, monkeypatch):
