@@ -116,10 +116,26 @@ def test_opted_in_school_uses_the_public_broker_with_its_login():
     assert cfg["prefix"] == "schoolair/v1/units"
 
 
-def test_not_opted_in_or_never_heard_keeps_the_in_house_default():
+def test_a_test_unit_not_opted_in_uses_the_in_house_default():
     for server in (None, OFF):
-        cfg, source = mp.choose_broker(mp.load_config({}), {}, server)
+        cfg, source = mp.choose_broker(mp.load_config({}), {}, server, "dev")
         assert source == "default" and cfg["host"] == mp.DEFAULT_HOST
+
+
+def test_a_school_unit_not_opted_in_publishes_nowhere():
+    """The office broker is a test-unit default, not a product one."""
+    for server in (None, OFF):
+        assert mp.choose_broker(mp.load_config({}), {}, server)[1] == "none"
+        assert mp.choose_broker(mp.load_config({}), {}, server, "stable")[1] == "none"
+
+
+def test_the_channel_comes_from_the_channel_file(tmp_path):
+    f = tmp_path / "channel"
+    assert mp.unit_channel(str(f)) == "stable"              # no file: a school unit
+    f.write_text("dev\n")
+    assert mp.unit_channel(str(f)) == "dev"
+    f.write_text("stable")
+    assert mp.unit_channel(str(f)) == "stable"
 
 
 def test_a_broker_set_by_hand_wins():

@@ -115,7 +115,7 @@ def _confirm_update_if_pending() -> None:
     except OSError as e:
         print(f"[OTA] Warning: could not clear pending-update marker: {e}")
 
-VERSION = "2.3.38"
+VERSION = "2.3.39"
 
 
 def _version_tuple(v: str) -> tuple[int, ...]:
@@ -130,9 +130,6 @@ def _version_is_older_than(min_version: str) -> bool:
 
 _PRIMARY_SERVER_URL   = os.getenv("NEW_SERVER_URL", "").rstrip("/")
 _PRIMARY_INGEST_URL   = os.getenv("NEW_INGEST_URL", f"{_PRIMARY_SERVER_URL}/aqc/v1/ingest") if _PRIMARY_SERVER_URL else ""
-_SECONDARY_SERVER_URL = os.getenv("SERVER_URL", "").rstrip("/")
-_SECONDARY_INGEST_URL = os.getenv("INGEST_URL", f"{_SECONDARY_SERVER_URL}/aqc/v1/ingest")
-_SECONDARY_AUTH_TOKEN = os.getenv("AUTH_TOKEN", "").strip()
 
 # Upload intervals: one reading goes to the server per interval (not
 # user-configurable; env vars for testing only). The names predate sampling,
@@ -145,9 +142,7 @@ READ_IDLE_SECONDS     = int(os.getenv("READ_INTERVAL_IDLE",    900))   # 15 min
 # upload interval, every sample is an upload again (the original behaviour).
 SAMPLE_SECONDS        = int(os.getenv("SAMPLE_INTERVAL",        15))   # 15 s (was 60 until 2.3.20; Martin, 2026-10-02)
 
-# Drain interval constants kept as reference (no longer drive a timer)
-DRAIN_ACTIVE_SECONDS  = int(os.getenv("DRAIN_INTERVAL_ACTIVE", 1800))
-DRAIN_IDLE_SECONDS    = int(os.getenv("DRAIN_INTERVAL_IDLE",   7200))
+# Upload stagger: a random offset per unit, so units don't all upload at once
 DRAIN_JITTER_MAX      = int(os.getenv("DRAIN_JITTER_MAX",       120))  # fallback jitter cap
 
 SETTINGS_PATH = Path("config/settings.json")
@@ -296,10 +291,6 @@ def validate_settings(settings: dict):
 
 def current_read_interval(settings: dict, now: time | None = None) -> int:
     return READ_ACTIVE_SECONDS if _in_active_window(settings, now) else READ_IDLE_SECONDS
-
-
-def current_drain_interval(settings: dict, now: time | None = None) -> int:
-    return DRAIN_ACTIVE_SECONDS if _in_active_window(settings, now) else DRAIN_IDLE_SECONDS
 
 
 def _seconds_to_next_boundary(interval: int, offset: int = 0, now: datetime | None = None) -> float:
@@ -539,25 +530,6 @@ async def _connectivity_ping_loop() -> None:
             continue
         ok = await _startup_connectivity_ping()
         delay = _PING_RECHECK_S if ok else min(delay * 2, _PING_RETRY_MAX_S)
-
-
-async def _mirror_batch(readings: list[dict]) -> None:
-    """Best-effort POST to the legacy secondary server. Never raises."""
-    if not _SECONDARY_INGEST_URL:
-        return
-    try:
-        async with httpx.AsyncClient(timeout=10) as client:
-            res = await client.post(
-                _SECONDARY_INGEST_URL,
-                headers={"Authorization": f"Bearer {_SECONDARY_AUTH_TOKEN}", "Content-Type": "application/json"},
-                json={"measurements": readings},
-            )
-        if not res.is_success:
-            print(f"[mirror] legacy server returned {res.status_code}")
-        else:
-            print(f"[mirror] legacy server received {len(readings)} reading(s)")
-    except Exception as e:
-        print(f"[mirror] legacy server unreachable: {e}")
 
 
 # ── OTA update ────────────────────────────────────────────────────────────────
@@ -1243,7 +1215,6 @@ async def _upload_loop() -> None:
             continue
 
         _update_credit(response)
-        asyncio.create_task(_mirror_batch([_format_reading(entry)]))
         await _handle_response(response)
         print(f"[upload] live reading sent (backlog: {backlog_count})")
         _set_led_ok()

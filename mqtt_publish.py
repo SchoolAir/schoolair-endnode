@@ -99,6 +99,7 @@ FLOWER_CAL = os.getenv("FLOWER_CALIBRATION", "/home/admin/flower/calibration.jso
 PROC_WIRELESS = os.getenv("PROC_WIRELESS", "/proc/net/wireless")
 PROC_UPTIME = os.getenv("PROC_UPTIME", "/proc/uptime")
 DEFAULT_HOST = os.getenv("SCHOOLAIR_MQTT_DEFAULT_HOST", "cp-localmqtt.com")   # override: tests only
+CHANNEL_FILE = os.getenv("SCHOOLAIR_CHANNEL_FILE", "/etc/schoolair-channel")    # override: tests only
 INGEST_PY = HERE / "jobs" / "ingest.py"      # holds VERSION
 
 POLL_S = 1.0          # how often latest.json is checked; samples come every ~15 s
@@ -193,7 +194,16 @@ def private_broker_address(host: str, resolve=socket.getaddrinfo):
     return None
 
 
-def choose_broker(cfg: dict, env: dict, server) -> tuple:
+def unit_channel(path: str = CHANNEL_FILE) -> str:
+    """"dev" for test units (they follow the dev branch), else "stable"."""
+    try:
+        with open(path) as f:
+            return "dev" if f.read().strip() == "dev" else "stable"
+    except OSError:
+        return "stable"
+
+
+def choose_broker(cfg: dict, env: dict, server, channel: str = "stable") -> tuple:
     """Which broker to use: (settings, source).
 
     source "env":     a broker set by hand in .env (MQTT_HOST): a school's or
@@ -201,15 +211,19 @@ def choose_broker(cfg: dict, env: dict, server) -> tuple:
     source "server":  the public broker, because the school opted in to
                       real-time data (mqtt_server_config: the first public
                       entry of the server's broker list, with its topic prefix).
-    source "default": the in-house test broker, only where it resolves to a
-                      private address (private_broker_address)."""
+    source "default": the in-house test broker, only on a test unit (dev
+                      channel) and only where it resolves to a private
+                      address (private_broker_address).
+    source "none":    a school unit with none of the above: it publishes
+                      nothing until the school opts in. (Until 2.3.38 every
+                      unit looked for the Can Picard office broker.)"""
     if env.get("MQTT_HOST", "").strip():
         return cfg, "env"
     if server and server.get("public"):
         return {**cfg, "host": server["host"], "port": server["port"], "tls": server["tls"],
                 "username": server["username"], "password": server["password"],
                 "prefix": server.get("prefix") or cfg["prefix"]}, "server"
-    return cfg, "default"
+    return cfg, ("default" if channel == "dev" else "none")
 
 
 def clear_messages(topics) -> list:
@@ -515,9 +529,15 @@ def main() -> int:
         return 0
     stamp = _server_config_stamp()
     server = mqtt_server_config.load()
-    cfg, source = choose_broker(cfg, env, server)
+    cfg, source = choose_broker(cfg, env, server, unit_channel())
     if source == "server":
         print(f"[mqtt] the school opted in to real-time data: public broker {cfg['host']}")
+    if source == "none":
+        print("[mqtt] no broker: real-time data is off for this school; waiting for the server")
+        while True:                                     # the school may opt in later
+            time.sleep(1)
+            if _server_config_stamp() != stamp:
+                _restart("the server changed the public broker settings")
 
     import paho.mqtt.client as mqtt               # on the Pi only; tests don't need it
 

@@ -310,22 +310,13 @@ def test_probe_uses_alternate_address_for_o3(tmp_path):
     assert o3[0]["detected_addr"] == 0x71
 
 
-def test_probe_fetches_driver_when_missing(tmp_path):
+def test_probe_skips_a_sensor_whose_driver_is_missing_and_downloads_nothing(tmp_path):
     with patch.object(sensor, "_i2c_scan", return_value={0x08}), \
          patch.object(sensor, "_BASE_DIR", tmp_path), \
-         patch.object(sensor, "_fetch_driver", return_value=True) as mock_fetch:
-        sensor.probe_aux_sensors()
-
-    mock_fetch.assert_called_once()
-
-
-def test_probe_skips_sensor_when_fetch_fails(tmp_path):
-    with patch.object(sensor, "_i2c_scan", return_value={0x08}), \
-         patch.object(sensor, "_BASE_DIR", tmp_path), \
-         patch.object(sensor, "_fetch_driver", return_value=False):
+         patch("urllib.request.urlretrieve") as fetch:
         active = sensor.probe_aux_sensors()
-
     assert active == []
+    fetch.assert_not_called()
 
 
 # ── read_aux_sensor ───────────────────────────────────────────────────────────

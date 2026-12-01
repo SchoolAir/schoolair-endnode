@@ -20,7 +20,6 @@ import jobs.ingest as ingest
 import db.queue as queue
 from jobs.ingest import (
     current_read_interval,
-    current_drain_interval,
     _seconds_to_next_boundary,
     _window_hours,
     validate_settings,
@@ -42,8 +41,6 @@ from jobs.ingest import (
     DRAIN_JITTER_MAX,
     READ_ACTIVE_SECONDS  as READ_ACTIVE,
     READ_IDLE_SECONDS    as READ_IDLE,
-    DRAIN_ACTIVE_SECONDS as DRAIN_ACTIVE,
-    DRAIN_IDLE_SECONDS   as DRAIN_IDLE,
 )
 
 S = {
@@ -112,18 +109,6 @@ def test_read_midnight_crossing():
     assert current_read_interval(night, time(23, 0)) == READ_ACTIVE
     assert current_read_interval(night, time(2, 0))  == READ_ACTIVE
     assert current_read_interval(night, time(12, 0)) == READ_IDLE
-
-
-# ── Drain interval ─────────────────────────────────────────────────────────────
-
-def test_drain_inside_window():
-    assert current_drain_interval(S, time(9, 0)) == DRAIN_ACTIVE
-
-def test_drain_before_window():
-    assert current_drain_interval(S, time(6, 59)) == DRAIN_IDLE
-
-def test_drain_end_is_exclusive():
-    assert current_drain_interval(S, time(16, 0)) == DRAIN_IDLE
 
 
 # ── Clock-boundary sleep ───────────────────────────────────────────────────────
@@ -1003,7 +988,6 @@ async def test_the_first_reading_after_a_start_is_uploaded(monkeypatch):
          patch("jobs.ingest.queue.count_pending", return_value=0), \
          patch("jobs.ingest._try_post", side_effect=fake_post), \
          patch("jobs.ingest._handle_response", new_callable=AsyncMock), \
-         patch("jobs.ingest._mirror_batch", new_callable=AsyncMock), \
          patch("jobs.ingest._confirm_update_if_pending"):
         await _run_read(S, [])                   # the read loop's first boundary
         task = asyncio.create_task(ingest._upload_loop())

@@ -470,10 +470,10 @@ that probe cycle is skipped so as not to interrupt an active wizard session.
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements-dev.txt   # the runtime packages plus pytest
 
 cp .env.example .env
-# Edit .env: set SERVER_URL and optionally DEVICE_NICKNAME
+# Edit .env: optionally set DEVICE_NICKNAME
 ```
 
 Run with the mock sensor (no Pi hardware needed):
@@ -559,8 +559,6 @@ See `.env.example` for the full list. Key ones:
 | Variable              | Default                   | Description |
 |-----------------------|---------------------------|-------------|
 | `AUTH_TOKEN`          | (empty)                   | Device auth token; written by the wizard on first boot |
-| `SERVER_URL`          | `https://data.schoolair.org` | Central server base URL (no trailing slash) |
-| `INGEST_URL`          | `{SERVER_URL}/node/aqc/v1/ingest` | Override the full ingest endpoint |
 | `MOCK_SENSOR_SCRIPT`  | `./read-sensor.sh`        | Sensor script; replace with `./scripts/mock-sensor.sh` for development |
 | `DEVICE_NICKNAME`     | (hostname)                | Display name shown on the dashboard |
 | `PORT`                | `8080`                    | Local Microdot server port |
@@ -640,11 +638,11 @@ schoolair-pi/
 ├── tests/                     103 tests across 7 modules
 │
 ├── main.py                    Entrypoint — ingest loop + Microdot server
-├── setup.py                   Recovery CLI (python -m setup)
 ├── read-sensor.sh             Invokes sen6x_read; sensor.py captures its stdout
 ├── schoolair_setup.sh         Unified installer + OTA updater (pass --update for field upgrades)
 ├── schoolair-update           Thin OTA wrapper → /usr/local/bin/ (root-owned, sudoers-approved)
 ├── state.py                   Shared in-memory sensor state for the dashboard
 ├── pyproject.toml             Project + pytest config
-└── requirements.txt           Python dependencies
+├── requirements.txt           Python packages installed on the unit
+└── requirements-dev.txt       plus the test tools (laptop only)
 ```

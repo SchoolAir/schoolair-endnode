@@ -349,6 +349,7 @@ def test_main_waits_instead_of_sending_when_the_default_broker_is_not_private(mo
     pytest.importorskip("paho.mqtt.client")
     monkeypatch.setattr(mp, "private_broker_address", lambda host: None)
     monkeypatch.setattr(mp.device_identity, "read_cpu_serial", lambda: "00000000a1b2c3d4")
+    monkeypatch.setattr(mp, "unit_channel", lambda: "dev")       # a test unit
 
     class Stop(Exception):
         pass
@@ -359,6 +360,30 @@ def test_main_waits_instead_of_sending_when_the_default_broker_is_not_private(mo
     with pytest.raises(Stop):
         mp.main()
     assert "not on this network" in capsys.readouterr().out
+
+
+def test_main_on_a_school_unit_not_opted_in_publishes_nowhere(monkeypatch, tmp_path, capsys):
+    (tmp_path / ".env").write_text("")
+    monkeypatch.setattr(mp, "ENV_PATH", tmp_path / ".env")
+    monkeypatch.setenv("MQTT_SERVER_CONFIG", str(tmp_path / "none.json"))
+    for k in list(os.environ):
+        if k.startswith("MQTT_") and k != "MQTT_SERVER_CONFIG":
+            monkeypatch.delenv(k)
+    monkeypatch.setattr(mp.mqtt_server_config, "load", lambda *a: None)
+    monkeypatch.setattr(mp, "unit_channel", lambda: "stable")
+    looked = []
+    monkeypatch.setattr(mp, "private_broker_address", lambda host: looked.append(host))
+
+    class Stop(Exception):
+        pass
+
+    def no_sleep(s):
+        raise Stop
+    monkeypatch.setattr(mp.time, "sleep", no_sleep)
+    with pytest.raises(Stop):
+        mp.main()
+    assert "real-time data is off" in capsys.readouterr().out
+    assert looked == []                                          # never looks for the office broker
 
 
 # ── every minute: Wi-Fi, uptime, flower ──────────────────────────────────────

@@ -40,7 +40,6 @@ All tests are async-aware via `asyncio_mode = "auto"` (set in `pyproject.toml`).
 | `registration_wizard/test_wizard.py` | 7 | — | Token detection, idle watchdog exits |
 | `services/test_sensor.py` | 16 | 1 | Sensor data parsing + subprocess call |
 | `test_main.py` | 4 | — | SIGTERM flush of both buffers to SQLite |
-| `test_setup.py` | 7 | — | `.env` token write + startup registration gate |
 | **Total** | **100** | **1** | |
 
 ---
@@ -195,11 +194,3 @@ on a clean shutdown.
 
 ---
 
-## `test_setup.py` — setup.py helpers (3 tests)
-
-Tests `write_env_token()` from `setup.py`.
-
-**`write_env_token`** (3 tests) — writes `AUTH_TOKEN=<value>` to the `.env` file
-- `test_write_env_token_creates_file_if_absent` — file does not exist → created with the token line
-- `test_write_env_token_updates_existing_token` — `AUTH_TOKEN=old` is replaced in-place; other lines (e.g. `SERVER_URL`) are preserved
-- `test_write_env_token_appends_if_key_absent` — file exists but has no `AUTH_TOKEN` line → token is appended
