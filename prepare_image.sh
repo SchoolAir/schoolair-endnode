@@ -22,9 +22,26 @@ ok()   { echo -e "  ${GREEN}✓${NC}  $*"; }
 echo -e "${BOLD}━━━ SchoolAir Golden Image Preparation ━━━${NC}"
 echo    "    User: ${ADMIN_USER}  |  Home: ${ADMIN_HOME}"
 
+# ── 0. The motor driver must be on the image ──────────────────────────────────
+# A shipped flower has no Wi-Fi until the school sets it up, and pigpio is
+# otherwise installed from the internet at first boot
+# (schoolair-pigpio-setup.service): without it on the image, a new flower
+# does not move until it is online. Checked before anything is wiped.
+# ALLOW_NO_PIGPIO=1 makes an image for units without a flower on purpose.
+if [ "${ALLOW_NO_PIGPIO:-0}" != 1 ]; then
+    if ! command -v pigpiod > /dev/null || [ ! -e /var/lib/schoolair-pigpio-installed ]; then
+        echo "pigpio is not installed on this unit: a flower made from this image would not move until it is online." >&2
+        echo "Install it (sudo systemctl start schoolair-pigpio-setup.service, with internet), or run with ALLOW_NO_PIGPIO=1." >&2
+        exit 1
+    fi
+fi
+
 # ── 1. Stop services ──────────────────────────────────────────────────────────
 step "Stopping services"
-for svc in schoolair-wizard schoolair-launcher schoolair schoolair-netwatch nodered sen6x nginx; do
+# The flower rewrites its calibration on every move, and the dev updater could
+# install over the files being cleaned: stop them too.
+for svc in schoolair-wizard schoolair-launcher schoolair schoolair-netwatch nodered sen6x nginx \
+           schoolair-flower schoolair-mqtt schoolair-ble schoolair-dev-update.timer schoolair-dev-update; do
     sudo systemctl stop "$svc" 2>/dev/null && ok "Stopped $svc" || true
 done
 
@@ -72,6 +89,31 @@ ok "config/criteria.json removed (no longer used)"
 # wifi_state.json tracks WiFi push credential_ids and pending acks.
 rm -f "${SCHOOLAIR_DIR}/config/wifi_state.json"
 ok "config/wifi_state.json removed (WiFi push state cleared)"
+# mqtt-server.json holds the broker login the server gave THIS unit (a
+# password): it must never ship inside an image. Each clone hears its own.
+rm -f "${SCHOOLAIR_DIR}/config/mqtt-server.json" "${SCHOOLAIR_DIR}/config/mqtt-server.json.tmp"
+ok "config/mqtt-server.json removed (broker login)"
+# The update channel: a test unit says "dev". No file = stable, which is what
+# every new card must start on.
+sudo rm -f /etc/schoolair-channel
+ok "/etc/schoolair-channel removed (clones start on stable)"
+# Indoor or outdoor: each clone checks its own sensor at first boot
+# (first_boot.sh → detect_unit_type.sh).
+sudo rm -f /etc/schoolair-unit-type
+ok "/etc/schoolair-unit-type removed (each clone checks its own sensor)"
+# The flower's calibration holds this unit's stops and last position. Back to
+# the standard build, position unknown, so each new flower homes first.
+FLOWER_DIR="${ADMIN_HOME}/flower"
+if [ -f "${FLOWER_DIR}/calibration.json" ]; then
+    if [ -f "${SCHOOLAIR_DIR}/flower/calibration.example.json" ]; then
+        cp "${SCHOOLAIR_DIR}/flower/calibration.example.json" "${FLOWER_DIR}/calibration.json"
+        ok "flower calibration reset to the standard build (position unknown)"
+    else
+        rm -f "${FLOWER_DIR}/calibration.json"
+        ok "flower calibration removed (setup installs the standard one)"
+    fi
+fi
+# Kept on purpose: pigpio and /var/lib/schoolair-pigpio-installed (step 0).
 
 # ── 4. nginx: ensure disabled so wizard owns port 80 on first boot ────────────
 step "Resetting nginx to disabled"
