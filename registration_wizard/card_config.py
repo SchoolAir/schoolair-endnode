@@ -72,7 +72,10 @@ NETWORK_WAIT_S = 120
 
 # SchoolAir's own pattern only (set_hostname.sh: schoolair-YYMDD-XXXX, the month
 # in hex): a unit stays recognisable in a network scan, so no other name is applied.
-_HOSTNAME = re.compile(r"^schoolair-[0-9]{2}[1-9A-C][0-9]{2}-[0-9a-f]{4}$")
+# schoolair-YYMDD-XXXX (cards before 2.3.41) or schoolair-<sticker ID> (lowercase
+# short_id, e.g. schoolair-6hccr). New cards leave the name out: the unit names
+# itself at first boot from its CPU serial.
+_HOSTNAME = re.compile(r"^schoolair-(?:[0-9]{2}[1-9A-C][0-9]{2}-[0-9a-f]{4}|[0-9a-hjkmnp-tv-z]{5})$")
 
 
 class Invalid(ValueError):
@@ -93,7 +96,7 @@ def _hostname(hn):
     if hn is None or hn == "":
         return None
     if not isinstance(hn, str) or not _HOSTNAME.match(hn):
-        raise Invalid("hostname must follow SchoolAir's pattern, schoolair-YYMDD-XXXX")
+        raise Invalid("hostname must follow SchoolAir's pattern, schoolair-<sticker ID> or schoolair-YYMDD-XXXX")
     return hn
 
 

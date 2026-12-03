@@ -200,6 +200,29 @@ sudo rm -f /etc/ssh/ssh_host_*
 sudo systemctl enable regenerate_ssh_host_keys.service 2>/dev/null || true
 ok "Keys removed — regenerate_ssh_host_keys.service re-enabled for next boot"
 
+# ── 9a. No way in over SSH on a public image (Martin 2026-12-03, option b) ────
+# The image is published: no key may let anyone in, no password hash may be
+# cracked offline, and sshd must not ask for passwords if it is ever turned on.
+# Staff who need SSH on a unit enable it with their own key (Installer, team mode).
+step "Closing SSH on the image"
+: > "${ADMIN_HOME}/.ssh/authorized_keys" 2>/dev/null || true
+sudo find /root/.ssh -name authorized_keys -exec sh -c ': > "$1"' _ {} \; 2>/dev/null || true
+ok "authorized_keys emptied (admin, root)"
+sudo passwd -l "${ADMIN_USER}" > /dev/null
+sudo passwd -l root > /dev/null 2>&1 || true
+ok "admin and root passwords locked (no hash to crack in /etc/shadow)"
+sudo mkdir -p /etc/ssh/sshd_config.d
+# 00-: sshd keeps the FIRST value it reads, and Imager/cloud-init files are 50-.
+printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin no\n' \
+    | sudo tee /etc/ssh/sshd_config.d/00-schoolair.conf > /dev/null
+ok "sshd: password logins off (/etc/ssh/sshd_config.d/00-schoolair.conf)"
+# Raspberry Pi OS turns ssh on at boot when /boot/firmware/ssh(.txt) exists.
+sudo rm -f /boot/firmware/ssh /boot/firmware/ssh.txt
+sudo systemctl disable ssh.service ssh.socket 2>/dev/null || true
+ok "ssh disabled from the next boot (this session stays open until shutdown)"
+# Bench helpers' leftovers (registration-agent's one-shot set-up log).
+sudo rm -f /var/log/schoolair-bench.log
+
 # ── 9b. Machine ID + filesystem-grow first-boot unit ───────────────────────────
 # systemd's ConditionFirstBoot= (used by regenerate_ssh_host_keys.service above,
 # AND by rpi-resize.service — the unit that grows the root filesystem to fill

@@ -10,7 +10,7 @@
 #
 # What this script does:
 #   0.  Pre-flight checks
-#   1.  Hostname  →  schoolair-YYMDD-XXXX  (skipped if already set; M = hex month)
+#   1.  Hostname  →  schoolair-<sticker ID>, e.g. schoolair-6hccr  (skipped if already set)
 #   2.  System packages
 #   3.  Clone SchoolAir repo  →  ~/schoolair/  (preserves .env on re-runs)
 #   4.  Python dependencies
@@ -277,7 +277,9 @@ if [[ "$MODE" == "setup" ]]; then
     chmod +x "$_SET_HN_TMP"
     ok "set_hostname.sh fetched from GitHub"
     CURRENT_HN=$(hostname)
-    if [[ "$CURRENT_HN" == schoolair-[0-9]* ]]; then
+    # Already named: schoolair-YYMDD-XXXX (before 2.3.41) or schoolair-<sticker ID>.
+    # A sticker ID may start with a letter, so both forms are checked.
+    if [[ "$CURRENT_HN" == schoolair-[0-9]* || "$CURRENT_HN" =~ ^schoolair-[0-9a-hjkmnp-tv-z]{5}$ ]]; then
         ok "Hostname already set: ${CURRENT_HN}  (not regenerated)"
         _HN_FILE=$(cat /etc/hostname 2>/dev/null | tr -d '[:space:]')
         if [ "$_HN_FILE" != "$CURRENT_HN" ]; then

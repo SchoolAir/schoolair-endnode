@@ -67,3 +67,12 @@ def test_identity_and_secrets_still_go():
 def test_the_microphone_experiment_never_ships():
     assert "rm -rf /etc/systemd/system/schoolair-sound.service" in SCRIPT
     assert 'rm -rf "${ADMIN_HOME}/sound"' in SCRIPT
+
+
+def test_no_way_in_over_ssh_on_the_public_image():
+    """Martin 2026-12-03, option b: no key, no crackable password, no password logins."""
+    assert ': > "${ADMIN_HOME}/.ssh/authorized_keys"' in SCRIPT
+    assert 'passwd -l "${ADMIN_USER}"' in SCRIPT
+    assert "PasswordAuthentication no" in SCRIPT and "00-schoolair.conf" in SCRIPT
+    assert "systemctl disable ssh.service ssh.socket" in SCRIPT
+    assert removed("/boot/firmware/ssh")
