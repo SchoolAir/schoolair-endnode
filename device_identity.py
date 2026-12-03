@@ -81,6 +81,23 @@ def short_id(cpu_serial: "str | None" = None) -> str:
                    for i in reversed(range(SHORT_ID_LENGTH)))
 
 
+UNIT_ID_LENGTH = 10
+
+
+def unit_id(cpu_serial: "str | None" = None) -> str:
+    """10-character unit ID: 50 bits of SHA-256 of the CPU serial. Its first 5
+    characters are short_id() (the sticker), so the sticker finds the unit,
+    while 10 characters keep IDs apart across thousands of units. The MQTT
+    topics (mqtt_publish.public_id), the Bluetooth status ("unit") and the
+    server's publicId() all use it. "" when the serial is unknown."""
+    serial = (cpu_serial or read_cpu_serial()).strip().lower()
+    if not serial or serial == UNKNOWN:
+        return ""
+    value = int.from_bytes(hashlib.sha256(serial.encode()).digest()[:7], "big") >> 6
+    return "".join(_SHORT_ID_ALPHABET[(value >> (5 * i)) & 31]
+                   for i in reversed(range(UNIT_ID_LENGTH)))
+
+
 def _read_env(path: Path) -> dict:
     env = {}
     try:

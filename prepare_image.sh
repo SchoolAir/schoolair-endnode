@@ -114,6 +114,15 @@ if [ -f "${FLOWER_DIR}/calibration.json" ]; then
     fi
 fi
 # Kept on purpose: pigpio and /var/lib/schoolair-pigpio-installed (step 0).
+# The microphone experiment (bench units only) is not part of the release or
+# the image (Martin 2026-12-03: a separate extension later).
+if [ -e /etc/systemd/system/schoolair-sound.service ] || [ -d "${ADMIN_HOME}/sound" ]; then
+    sudo systemctl disable --now schoolair-sound.service 2>/dev/null || true
+    sudo rm -rf /etc/systemd/system/schoolair-sound.service /etc/systemd/system/schoolair-sound.service.d
+    rm -rf "${ADMIN_HOME}/sound"
+    sudo systemctl daemon-reload
+    ok "microphone experiment removed (schoolair-sound)"
+fi
 
 # ── 4. nginx: ensure disabled so wizard owns port 80 on first boot ────────────
 step "Resetting nginx to disabled"

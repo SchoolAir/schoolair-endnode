@@ -62,3 +62,8 @@ def test_identity_and_secrets_still_go():
     for path in (".device_token", "queue.db", "config/settings.json", "/etc/ssh/ssh_host_",
                  "/etc/schoolair-flower-fitted", "/var/lib/schoolair/hardware.json"):
         assert removed(path), path
+
+
+def test_the_microphone_experiment_never_ships():
+    assert "rm -rf /etc/systemd/system/schoolair-sound.service" in SCRIPT
+    assert 'rm -rf "${ADMIN_HOME}/sound"' in SCRIPT

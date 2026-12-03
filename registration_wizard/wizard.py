@@ -1375,7 +1375,11 @@ def _get_mac_address() -> str:
             return pathlib.Path(f"/sys/class/net/{iface}/address").read_text().strip()
         except OSError:
             pass
-    for p in pathlib.Path("/sys/class/net").iterdir():
+    try:
+        ifaces = list(pathlib.Path("/sys/class/net").iterdir())
+    except OSError:
+        ifaces = []                      # no /sys (tests on a laptop)
+    for p in ifaces:
         if p.name == "lo":
             continue
         try:

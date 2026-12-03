@@ -162,3 +162,16 @@ def test_short_id_is_five_unambiguous_characters_and_stable():
 def test_short_id_defaults_to_this_pi(monkeypatch):
     monkeypatch.setattr(di, "read_cpu_serial", lambda: PI_A[0])
     assert di.short_id() == di.short_id(PI_A[0])
+
+
+def test_unit_id_is_the_server_id_and_starts_with_the_sticker():
+    """The same vectors as schoolair-server publicId() (tests/test_mqtt_server_config.py)."""
+    for serial, uid in (("1234", "0EP6EGGPYF"), ("10000000abcdef01", "G1VCWBZVMG"),
+                        (" 10000000ABCDEF01 ", "G1VCWBZVMG"), ("00000000deadbeef", "MZR8MGWJEZ")):
+        assert di.unit_id(serial) == uid
+        assert uid.startswith(di.short_id(serial))
+
+
+def test_unit_id_is_empty_when_the_serial_is_unknown(monkeypatch):
+    monkeypatch.setattr(di, "read_cpu_serial", lambda: di.UNKNOWN)
+    assert di.unit_id() == ""

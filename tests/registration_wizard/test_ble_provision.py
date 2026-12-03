@@ -243,6 +243,17 @@ async def test_start_reports_the_sensor_and_the_current_network(backend, started
     assert _status(started) == {"code": "idle", "message": "", "registered": False, "sensor": "SEN65", "wifi": "Home"}
 
 
+async def test_idle_status_carries_the_10_character_unit_id(prov, monkeypatch):
+    """The install page saves it (flower_stock.unit_code) and checks its first
+    5 characters against the advertised name."""
+    monkeypatch.setattr(ble_provision, "UNIT_ID", "G1VCWBZVMG")
+    prov._idle_status()
+    assert _status(prov)["unit"] == "G1VCWBZVMG"
+    monkeypatch.setattr(ble_provision, "UNIT_ID", "")            # serial unknown: left out
+    prov._idle_status()
+    assert "unit" not in _status(prov)
+
+
 async def test_start_with_the_hotspot_up_reports_no_network(backend, started, monkeypatch):
     monkeypatch.setattr(ble_provision, "_detect_sensor", AsyncMock(return_value=None))
     monkeypatch.setattr(ble_provision.backend, "_current_wifi", AsyncMock(return_value=("", "")))

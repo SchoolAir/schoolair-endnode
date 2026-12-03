@@ -75,7 +75,6 @@ Settings, in the unit's .env (never in this repo):
     MQTT_HA_PREFIX=homeassistant
 """
 
-import hashlib
 import ipaddress
 import json
 import os
@@ -122,8 +121,6 @@ METRICS = {
     "nox":         "nox",          # Sensirion index, outdoor (SEN65)
 }
 
-_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"   # Crockford base32, as the sticker
-
 
 # ── Pure helpers (tested on a laptop) ────────────────────────────────────────
 
@@ -132,9 +129,7 @@ def public_id(cpu_serial: str) -> str:
     serial. Its first 5 characters are the sticker ID (device_identity.short_id
     takes the first 25 of the same bits), so the sticker finds the unit, while
     10 characters keep IDs apart across thousands of units."""
-    serial = cpu_serial.strip().lower()
-    value = int.from_bytes(hashlib.sha256(serial.encode()).digest()[:7], "big") >> 6
-    return "".join(_ALPHABET[(value >> (5 * i)) & 31] for i in reversed(range(10)))
+    return device_identity.unit_id(cpu_serial)
 
 
 def read_env(path: Path) -> dict:
