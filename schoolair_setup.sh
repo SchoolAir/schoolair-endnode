@@ -806,7 +806,7 @@ ok "sudoers: ${ADMIN_USER} may start schoolair-wizard / run schoolair-update wit
 step "15 / systemd services"
 DEPLOY_DIR="${SCHOOLAIR_DIR}/deploy"
 
-for svc in sen6x.service schoolair.service schoolair-wizard.service schoolair-ble.service schoolair-launcher.service schoolair-netwatch.service schoolair-pigpio-setup.service schoolair-detect-hardware.service schoolair-hardware-check.service schoolair-led.service schoolair-update-watchdog.service schoolair-update-watchdog.timer schoolair-dev-update.service schoolair-dev-update.timer schoolair-mqtt.service schoolair-pigpio-watch.service; do
+for svc in sen6x.service schoolair.service schoolair-wizard.service schoolair-ble.service schoolair-launcher.service schoolair-netwatch.service schoolair-pigpio-setup.service schoolair-detect-hardware.service schoolair-hardware-check.service schoolair-led.service schoolair-smart-led.service schoolair-update-watchdog.service schoolair-update-watchdog.timer schoolair-dev-update.service schoolair-dev-update.timer schoolair-mqtt.service schoolair-pigpio-watch.service; do
     if [ -f "${DEPLOY_DIR}/${svc}" ]; then
         install_with_backup "${DEPLOY_DIR}/${svc}" "/etc/systemd/system/${svc}"
         ok "${svc} installed"
@@ -882,6 +882,27 @@ fi
 if [ -f /boot/firmware/config.txt ] && grep -q '^gpio=24=op,dh' /boot/firmware/config.txt; then
     sed -i -e '/^# SchoolAir status LED: on from firmware start/d' -e '/^gpio=24=op,dh/d' /boot/firmware/config.txt
     ok "config.txt: removed obsolete full-brightness LED line"
+fi
+
+# The flower's smart LED (smart_led.py) is drawn by the SPI hardware on GPIO10.
+# It needs SPI on, and the core clock held at 250 MHz: SPI's clock is divided
+# from it, and a Pi Zero W otherwise moves it between 250 and 400 MHz, which
+# would make every LED pulse 1.6 times too short. Flower units only (detect_flower.sh
+# has run above); both lines take effect at the next boot.
+if [ -e /etc/schoolair-flower-fitted ]; then
+    SMART_LED_CFG=""
+    for f in /boot/firmware/config.txt /boot/config.txt; do [ -f "$f" ] && { SMART_LED_CFG="$f"; break; }; done
+    if [ -n "$SMART_LED_CFG" ]; then
+        changed=0
+        if ! grep -q '^dtparam=spi=on' "$SMART_LED_CFG"; then
+            printf '%s\n' "# SchoolAir smart LED: SPI on GPIO10" "dtparam=spi=on" >> "$SMART_LED_CFG"; changed=1
+        fi
+        if ! grep -q '^core_freq=' "$SMART_LED_CFG"; then
+            printf '%s\n' "# SchoolAir smart LED: steady SPI clock" "core_freq=250" >> "$SMART_LED_CFG"; changed=1
+        fi
+        [ "$changed" = 1 ] && ok "config.txt: SPI on, core clock 250 MHz (smart LED, from the next boot)" \
+                           || ok "config.txt: smart LED settings already there"
+    fi
 fi
 
 # Housekeeping jobs (apt, fstrim, ...) run right after boot on a Pi Zero W and
@@ -967,6 +988,10 @@ systemctl enable schoolair-mqtt.service 2>/dev/null || true
 systemctl enable schoolair-pigpio-watch.service 2>/dev/null || true
 systemctl enable schoolair-pigpio-setup.service 2>/dev/null || true
 systemctl enable schoolair-led.service 2>/dev/null || true
+systemctl enable schoolair-smart-led.service 2>/dev/null || true
+# Its unit's conditions keep it off on units without the flower; without SPI
+# (before the next boot) smart_led.py exits by itself.
+[ -e /etc/schoolair-flower-fitted ] && systemctl restart --no-block schoolair-smart-led.service 2>/dev/null || true
 systemctl enable schoolair-detect-hardware.service 2>/dev/null || true
 systemctl enable schoolair-hardware-check.service 2>/dev/null || true
 # The hardware record (hardware_record.py) now, not only at the next boot. On an
