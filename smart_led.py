@@ -60,9 +60,10 @@ PARTS = {
     "PL9823": {"order": "RGB", "zero": "11000000000", "one": "11111111100"},
     "APA106": {"order": "RGB", "zero": "11000000000", "one": "11111111100"},
 }
-# The part fitted: change here once Martin's LED is confirmed (4 Dec: a 5 mm
-# 4-leg part, probably PL9823 or APA106).
-LED_PART = "WS2812B"
+# The part fitted. Martin's (4 Dec) is a 5 mm part with 4 legs: from the flat
+# side, short outer leg, VCC, GND, short outer leg, which is PL9823/APA106's
+# DIN, VDD, GND, DOUT. PL9823 is the starting guess; change it here if wrong.
+LED_PART = "PL9823"
 # Linux spidev ioctl: _IOW('k', 4, __u32)
 SPI_IOC_WR_MAX_SPEED_HZ = 0x40046B04
 
