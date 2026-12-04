@@ -144,3 +144,12 @@ def test_the_loop_sleeps_until_the_colour_changes():
     assert abs(sl._next_change_s(error, 4) - 0.9) < 1e-9
     steady = sl._frames("no_sensor")
     assert sl._next_change_s(steady, 0) == sl.FRAME_S
+
+
+def test_pulse_widths_fit_the_ws2812d():
+    bit_ns = 1e9 / 6_250_000
+    spec = sl.PARTS["WS2812D"]
+    t0h, t1h = spec["zero"].count("1") * bit_ns, spec["one"].count("1") * bit_ns
+    assert 220 <= t0h <= 380 and 580 <= t1h <= 1000
+    assert 580 <= len(spec["one"]) * bit_ns - t1h <= 1000
+    assert _bits(sl._encode((1, 2, 3), "WS2812D"), "WS2812D") == f"{1:08b}{2:08b}{3:08b}"

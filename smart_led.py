@@ -54,16 +54,22 @@ PARTS = {
     "WS2812B": {"order": "GRB", "zero": "11000000", "one": "11111000"},
     # SK6812 RGBW: WS2812 timing, a fourth (white) byte, left off
     "SK6812-RGBW": {"order": "GRBW", "zero": "11000000", "one": "11111000"},
+    # Worldsemi WS2812D-F5 / -F8 (5 / 8 mm through-hole, Martin's from Diotronic):
+    # 9 SPI bits = 1.44 us (spec 1.25 +/- 0.6), WS2812 v5 windows
+    #   0: high 320 ns (spec 220-380), low 1120 ns (580-1000; long lows are tolerated)
+    #   1: high 800 ns (spec 580-1000), low 640 ns (580-1000)
+    # Colour order RGB is a guess (through-hole parts usually are); if "ok" shows red
+    # instead of green, it is GRB.
+    "WS2812D": {"order": "RGB", "zero": "110000000", "one": "111110000"},
     # PL9823 / APA106 (5 mm, 4 legs): slower bits, 11 SPI bits = 1.76 us (spec 1.71)
     #   0: high 320 ns (spec 350 +/- 150), low 1440 ns (1360 +/- 150)
     #   1: high 1440 ns (spec 1360 +/- 150), low 320 ns (350 +/- 150)
     "PL9823": {"order": "RGB", "zero": "11000000000", "one": "11111111100"},
     "APA106": {"order": "RGB", "zero": "11000000000", "one": "11111111100"},
 }
-# The part fitted. Martin's (4 Dec) is a 5 mm part with 4 legs: from the flat
-# side, short outer leg, VCC, GND, short outer leg, which is PL9823/APA106's
-# DIN, VDD, GND, DOUT. PL9823 is the starting guess; change it here if wrong.
-LED_PART = "PL9823"
+# The part fitted: Martin's are Worldsemi WS2812D-F5 and -F8 (procurement,
+# 4 Dec). Legs from the flat side: DIN, VDD, GND, DOUT (VDD/GND by meter).
+LED_PART = "WS2812D"
 # Linux spidev ioctl: _IOW('k', 4, __u32)
 SPI_IOC_WR_MAX_SPEED_HZ = 0x40046B04
 
