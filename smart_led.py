@@ -17,8 +17,8 @@ flower rules (_resolve_state). Only the drawing differs.
 
 Wiring: LED data (DIN) to GPIO10 = SPI0 MOSI = header pin 19; 5 V on pin 2
 or 4; GND on pin 6 or 9. A WS2812 wants a pulse train with exact timing,
-and the SPI hardware sends one: every LED bit becomes one SPI byte, mostly
-high for a 1 and briefly high for a 0 (see _encode). So nothing here uses
+and the SPI hardware sends one: every LED bit becomes a run of SPI bits,
+mostly high for a 1 and briefly high for a 0 (see PARTS and _encode). So nothing here uses
 pigpiod, and the stepper's pigpio waves are never touched. That is why
 this LED can run beside the flower, which the plain LED could not
 (schoolair-led.service).
@@ -29,8 +29,9 @@ Needs, in config.txt (schoolair_setup.sh adds them on flower units):
                      Pi Zero W otherwise moves between 250 and 400 MHz; at
                      400 every pulse would be 1.6 times too short.
 
-Optional /etc/schoolair-smart-led: one word for the LED's colour order,
-GRB (WS2812B, the default) or GRBW (SK6812 RGBW, white left off).
+Which LED: LED_PART (one of PARTS), which sets both the colour order and
+the pulse timing. /etc/schoolair-smart-led, if present, holds a part name
+that overrides it on one unit.
 """
 
 import fcntl
@@ -45,10 +46,23 @@ SPI_DEVICE = "/dev/spidev0.0"
 CONFIG_FILE = "/etc/schoolair-smart-led"
 SPI_WAIT_S = 30.0           # /dev/spidev0.0 can appear a moment after we start
 SPI_HZ = 6_400_000          # the kernel rounds down to 250 MHz / 40 = 6.25 MHz: 160 ns per SPI bit
-# 8 SPI bits per LED bit at 160 ns (1.28 us per LED bit, WS2812B: 1.25 +/- 0.6):
-#   0 -> 11000000: high 320 ns (spec 400 +/- 150), low 960 ns
-#   1 -> 11111000: high 800 ns (spec 800 +/- 150), low 480 ns
-_ZERO, _ONE = 0xC0, 0xF8
+# Each part: the order its colour bytes go out in, and the SPI bits (160 ns
+# each) that draw an LED 0 and an LED 1.
+PARTS = {
+    # WS2812B (and 5 mm F5/F8 WS2811 clones): 8 SPI bits = 1.28 us per LED bit (spec 1.25 +/- 0.6)
+    #   0: high 320 ns (spec 400 +/- 150), low 960 ns;  1: high 800 ns (spec 800 +/- 150), low 480 ns
+    "WS2812B": {"order": "GRB", "zero": "11000000", "one": "11111000"},
+    # SK6812 RGBW: WS2812 timing, a fourth (white) byte, left off
+    "SK6812-RGBW": {"order": "GRBW", "zero": "11000000", "one": "11111000"},
+    # PL9823 / APA106 (5 mm, 4 legs): slower bits, 11 SPI bits = 1.76 us (spec 1.71)
+    #   0: high 320 ns (spec 350 +/- 150), low 1440 ns (1360 +/- 150)
+    #   1: high 1440 ns (spec 1360 +/- 150), low 320 ns (350 +/- 150)
+    "PL9823": {"order": "RGB", "zero": "11000000000", "one": "11111111100"},
+    "APA106": {"order": "RGB", "zero": "11000000000", "one": "11111111100"},
+}
+# The part fitted: change here once Martin's LED is confirmed (4 Dec: a 5 mm
+# 4-leg part, probably PL9823 or APA106).
+LED_PART = "WS2812B"
 # Linux spidev ioctl: _IOW('k', 4, __u32)
 SPI_IOC_WR_MAX_SPEED_HZ = 0x40046B04
 
@@ -86,12 +100,12 @@ def _level(state: str, t: float) -> float:
 _CYCLE_S = {"ok": ls.OK_CYCLE_S, "thinking": ls.THINKING_CYCLE_S, "ap": 2.35, "error": 1.0, "no_sensor": FRAME_S}
 
 
-def _frames(state: str, order: str):
+def _frames(state: str, part: str = None):
     """One repeat of a state's pattern, as the SPI bytes of every FRAME_S
     step. Worked out once per state: a Pi Zero W has one slow core, and the
     loop then only looks up the next frame."""
     n = max(1, round(_CYCLE_S[state] / FRAME_S))
-    return [_encode(_rgb(state, i * FRAME_S), order) for i in range(n)]
+    return [_encode(_rgb(state, i * FRAME_S), part) for i in range(n)]
 
 
 def _next_change_s(frames, i: int) -> float:
@@ -109,28 +123,32 @@ def _rgb(state: str, t: float):
     return tuple(round(c * PEAK * level) for c in COLOURS[state])
 
 
-def _colour_order() -> str:
+def _led_part() -> str:
+    """LED_PART, unless /etc/schoolair-smart-led names another known part."""
     try:
         with open(CONFIG_FILE) as f:
-            order = f.read().strip().upper()
-        if order in ("GRB", "RGB", "GRBW"):
-            return order
+            name = f.read().strip().upper()
+        for part in PARTS:
+            if part.upper() == name:
+                return part
     except OSError:
         pass
-    return "GRB"
+    return LED_PART
 
 
-_BYTE = [bytes(_ONE if (v >> (7 - i)) & 1 else _ZERO for i in range(8)) for v in range(256)]
-
-
-def _encode(rgb, order: str = "GRB") -> bytes:
-    """One LED's colour as the SPI bytes that draw it. A leading zero byte
-    makes sure the line starts low; a trailing one leaves it low, which the
-    LED takes as "show it" once it has lasted 280 us (the next frame is
-    25 ms away)."""
+def _encode(rgb, part: str = None) -> bytes:
+    """One LED's colour as the SPI bytes that draw it. The colour's bits,
+    most significant first, each become the part's run of SPI bits; the runs
+    are packed into bytes. A leading zero byte makes sure the line starts
+    low; the zero padding at the end leaves it low, which the LED takes as
+    "show it" once it has lasted 280 us (the next frame is 25 ms away)."""
+    spec = PARTS[part or LED_PART]
     r, g, b = rgb
     channels = {"R": r, "G": g, "B": b, "W": 0}
-    return b"\x00" + b"".join(_BYTE[channels[c]] for c in order) + b"\x00"
+    bits = "".join(spec["one"] if (channels[c] >> (7 - i)) & 1 else spec["zero"]
+                   for c in spec["order"] for i in range(8))
+    bits += "0" * (-len(bits) % 8)
+    return b"\x00" + int(bits, 2).to_bytes(len(bits) // 8, "big") + b"\x00"
 
 
 def _open_spi(path: str = SPI_DEVICE, wait_s: float = SPI_WAIT_S):
@@ -149,7 +167,7 @@ def main() -> None:
     if fd is None:
         print(f"[smart-led] {SPI_DEVICE} not there — SPI is off (dtparam=spi=on, then reboot); exiting")
         return
-    order = _colour_order()
+    part = _led_part()
 
     # Same reset as led_status.py: this service replaces it on flower units,
     # so it owns preparing the shared state file.
@@ -164,7 +182,7 @@ def main() -> None:
     ls._publish_error(None)
     threading.Thread(target=ls._health_monitor_loop, args=(health,), daemon=True).start()
     signal.signal(signal.SIGTERM, ls._on_sigterm)
-    print(f"[smart-led] {SPI_DEVICE} at {SPI_HZ} Hz, order {order}, peak {PEAK}/255")
+    print(f"[smart-led] {SPI_DEVICE} at {SPI_HZ} Hz, {part}, peak {PEAK}/255")
 
     frames: dict = {}
     state, last_state, started = None, None, time.monotonic()
@@ -189,7 +207,7 @@ def main() -> None:
                     print(f"[smart-led] state {last_state} -> {state}")
                     last_state, started = state, now
             if state not in frames:
-                frames[state] = _frames(state, order)
+                frames[state] = _frames(state, part)
             pattern = frames[state]
             elapsed = now - started
             i = int(elapsed / FRAME_S) % len(pattern)
@@ -201,7 +219,7 @@ def main() -> None:
     finally:
         ls._publish_error(None)
         try:
-            os.write(fd, _encode((0, 0, 0), order))
+            os.write(fd, _encode((0, 0, 0), part))
         except OSError:
             pass
         os.close(fd)

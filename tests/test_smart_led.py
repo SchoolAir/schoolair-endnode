@@ -8,29 +8,57 @@ import smart_led as sl
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def _bits(frame: bytes) -> str:
-    """The LED bits a frame carries: one SPI byte per bit, leading/trailing 0x00 dropped."""
-    body = frame[1:-1]
+def _bits(frame: bytes, part: str = "WS2812B") -> str:
+    """The LED bits a frame carries, decoded from its SPI bits."""
+    spec = sl.PARTS[part]
     assert frame[0] == 0 and frame[-1] == 0
-    assert all(b in (sl._ZERO, sl._ONE) for b in body)
-    return "".join("1" if b == sl._ONE else "0" for b in body)
+    spi = "".join(f"{b:08b}" for b in frame[1:-1])
+    width, out = len(spec["one"]), ""
+    while len(spi) >= width and "1" in spi[:width]:
+        run, spi = spi[:width], spi[width:]
+        assert run in (spec["zero"], spec["one"]), run
+        out += "1" if run == spec["one"] else "0"
+    assert set(spi) <= {"0"}                       # padding only
+    return out
 
 
 def test_pulse_widths_fit_the_ws2812_at_6_25_mhz():
     bit_ns = 1e9 / 6_250_000                       # what the kernel makes of SPI_HZ at core 250 MHz
     high = lambda byte: bin(byte).count("1") * bit_ns
-    assert bin(sl._ZERO)[2:].startswith("11") and high(sl._ZERO) == 320       # T0H 400 +/- 150
-    assert high(sl._ONE) == 800                                               # T1H 800 +/- 150
-    assert 1.25e3 - 600 <= 8 * bit_ns <= 1.25e3 + 600
+    ws = sl.PARTS["WS2812B"]
+    high = lambda run: run.count("1") * bit_ns
+    assert high(ws["zero"]) == 320 and high(ws["one"]) == 800        # T0H 400, T1H 800, +/- 150
+    assert 1.25e3 - 600 <= len(ws["one"]) * bit_ns <= 1.25e3 + 600
+
+
+def test_pulse_widths_fit_the_pl9823_and_apa106():
+    bit_ns = 1e9 / 6_250_000
+    for part in ("PL9823", "APA106"):
+        spec = sl.PARTS[part]
+        assert spec["order"] == "RGB"
+        t0h, t1h = spec["zero"].count("1") * bit_ns, spec["one"].count("1") * bit_ns
+        t0l, t1l = len(spec["zero"]) * bit_ns - t0h, len(spec["one"]) * bit_ns - t1h
+        assert abs(t0h - 350) <= 150 and abs(t1h - 1360) <= 150
+        assert abs(t0l - 1360) <= 150 and abs(t1l - 350) <= 150
+        assert all(set(run) <= {"0", "1"} and run.rstrip("0") == "1" * run.count("1")
+                   for run in (spec["zero"], spec["one"]))           # one high run, then low
 
 
 def test_colour_goes_out_green_first_most_significant_bit_first():
-    assert _bits(sl._encode((1, 2, 3))) == f"{2:08b}{1:08b}{3:08b}"
-    assert _bits(sl._encode((255, 0, 128), "RGB")) == f"{255:08b}{0:08b}{128:08b}"
+    assert _bits(sl._encode((1, 2, 3), "WS2812B")) == f"{2:08b}{1:08b}{3:08b}"
+
+
+def test_pl9823_goes_out_red_first():
+    assert _bits(sl._encode((255, 0, 128), "PL9823"), "PL9823") == f"{255:08b}{0:08b}{128:08b}"
+
+
+def test_the_part_is_one_constant():
+    assert sl.LED_PART in sl.PARTS
+    assert sl._encode((5, 6, 7)) == sl._encode((5, 6, 7), sl.LED_PART)
 
 
 def test_rgbw_leds_get_32_bits_with_white_off():
-    assert _bits(sl._encode((9, 8, 7), "GRBW")) == f"{8:08b}{9:08b}{7:08b}{0:08b}"
+    assert _bits(sl._encode((9, 8, 7), "SK6812-RGBW"), "SK6812-RGBW") == f"{8:08b}{9:08b}{7:08b}{0:08b}"
 
 
 def test_each_state_has_its_own_colour_and_never_exceeds_the_peak():
@@ -62,14 +90,14 @@ def test_no_spi_device_means_a_quiet_exit(tmp_path):
     assert sl._open_spi(str(tmp_path / "spidev0.0"), wait_s=0) is None
 
 
-def test_colour_order_file(tmp_path, monkeypatch):
+def test_a_unit_can_name_its_own_part(tmp_path, monkeypatch):
     cfg = tmp_path / "schoolair-smart-led"
     monkeypatch.setattr(sl, "CONFIG_FILE", str(cfg))
-    assert sl._colour_order() == "GRB"
-    cfg.write_text("grbw\n")
-    assert sl._colour_order() == "GRBW"
+    assert sl._led_part() == sl.LED_PART
+    cfg.write_text("pl9823\n")
+    assert sl._led_part() == "PL9823"
     cfg.write_text("nonsense")
-    assert sl._colour_order() == "GRB"
+    assert sl._led_part() == sl.LED_PART
 
 
 def test_spi_speed_ioctl_number():
@@ -104,15 +132,15 @@ def test_detect_flower_starts_and_stops_it():
 
 
 def test_patterns_are_precomputed_one_cycle_long():
-    assert len(sl._frames("ok", "GRB")) == round(sl.ls.OK_CYCLE_S / sl.FRAME_S)
-    assert len(sl._frames("no_sensor", "GRB")) == 1
-    error = sl._frames("error", "GRB")
+    assert len(sl._frames("ok")) == round(sl.ls.OK_CYCLE_S / sl.FRAME_S)
+    assert len(sl._frames("no_sensor")) == 1
+    error = sl._frames("error")
     assert error[0] == sl._encode((sl.PEAK, 0, 0)) and error[-1] == sl._encode((0, 0, 0))
 
 
 def test_the_loop_sleeps_until_the_colour_changes():
-    error = sl._frames("error", "GRB")                    # on 100 ms, off 900 ms
+    error = sl._frames("error")                    # on 100 ms, off 900 ms
     assert abs(sl._next_change_s(error, 0) - 0.1) < 1e-9
     assert abs(sl._next_change_s(error, 4) - 0.9) < 1e-9
-    steady = sl._frames("no_sensor", "GRB")
+    steady = sl._frames("no_sensor")
     assert sl._next_change_s(steady, 0) == sl.FRAME_S
