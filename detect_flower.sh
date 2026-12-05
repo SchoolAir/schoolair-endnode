@@ -87,15 +87,11 @@ if [ -z "$hi" ]; then
         "$SYSTEMCTL" stop schoolair-led.service 2>/dev/null \
             && log "flower fitted — status LED service stopped" || true
     fi
-    # The flower's own smart LED (SPI, not pigpiod) runs instead; its unit
-    # skipped the start at boot if the marker is new.
-    "$SYSTEMCTL" start --no-block schoolair-smart-led.service 2>/dev/null || true
     exit 0
 elif [ -z "$lo" ]; then
     rm -f "$FLOWER_MARKER"
     record no
     log "no driver board on GPIO${hi# } — no flower"
-    "$SYSTEMCTL" stop --no-block schoolair-smart-led.service 2>/dev/null || true
     exit 1
 else
     log "WARNING: driver board on GPIO${lo# } but not on GPIO${hi# } — check the jumper wires; flower marker left as it was"

@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """smart_led.py — the flower's single smart (WS2812-type) status LED.
 
-Martin, 2026-12-04: try one smart LED on the flower, kept only if testing
-shows it is useful. It shows the same five states as the plain LED
+An extension (experimental), not part of the release or the card image:
+install.sh in this folder puts it on one unit. Martin, 2026-12-05: "it
+doesn't provide enough benefit to keep it" in the product; kept here for
+later. The 2026-12-04 trial never got the LED on TEST to light (wiring and
+supply voltage unresolved). It shows the same five states as the plain LED
 (led_status.py), now with a colour each:
 
   ok        — all's good, uploading normally   → green, slow breathe
@@ -23,7 +26,7 @@ pigpiod, and the stepper's pigpio waves are never touched. That is why
 this LED can run beside the flower, which the plain LED could not
 (schoolair-led.service).
 
-Needs, in config.txt (schoolair_setup.sh adds them on flower units):
+Needs, in config.txt (install.sh adds them, uninstall.sh removes them):
   dtparam=spi=on   — the /dev/spidev0.0 device
   core_freq=250    — the SPI clock is divided from the core clock, which a
                      Pi Zero W otherwise moves between 250 and 400 MHz; at
@@ -37,10 +40,13 @@ that overrides it on one unit.
 import fcntl
 import os
 import signal
+import sys
 import threading
 import time
 
-import led_status as ls
+# The state rules live in the firmware itself (led_status.py).
+sys.path.insert(0, os.environ.get("SCHOOLAIR_DIR", "/home/admin/schoolair"))
+import led_status as ls  # noqa: E402
 
 SPI_DEVICE = "/dev/spidev0.0"
 CONFIG_FILE = "/etc/schoolair-smart-led"

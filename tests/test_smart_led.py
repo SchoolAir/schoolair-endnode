@@ -1,11 +1,14 @@
-"""tests/test_smart_led.py — the flower's single smart LED (smart_led.py)."""
+"""tests/test_smart_led.py — the smart LED extension (extensions/smart-led)."""
 
 import re
+import subprocess
+import sys
 from pathlib import Path
 
-import smart_led as sl
-
 ROOT = Path(__file__).resolve().parent.parent
+EXT = ROOT / "extensions/smart-led"
+sys.path.insert(0, str(EXT))
+import smart_led as sl  # noqa: E402
 
 
 def _bits(frame: bytes, part: str = "WS2812B") -> str:
@@ -106,29 +109,47 @@ def test_spi_speed_ioctl_number():
 
 
 def test_service_runs_on_flower_units_only():
-    unit = (ROOT / "deploy/schoolair-smart-led.service").read_text()
+    unit = (EXT / "schoolair-smart-led.service").read_text()
     assert "ConditionPathExists=/etc/schoolair-flower-fitted" in unit
-    assert "smart_led.py" in unit and "pigpiod" not in unit.split("[Service]")[1]
+    assert "ExecStart=/usr/bin/python3 -u /home/admin/smart-led/smart_led.py" in unit
+    assert "pigpiod" not in unit.split("[Service]")[1]
 
 
-def test_setup_installs_it_and_turns_spi_on_for_flowers():
+def test_install_scripts_parse_and_undo_each_other():
+    for name in ("install.sh", "uninstall.sh"):
+        subprocess.run(["bash", "-n", str(EXT / name)], check=True)
+    install, uninstall = (EXT / "install.sh").read_text(), (EXT / "uninstall.sh").read_text()
+    for line in ("dtparam=spi=on", "core_freq=250"):
+        assert line in install
+    for comment in ("# SchoolAir smart LED: SPI on GPIO10", "# SchoolAir smart LED: steady SPI clock"):
+        assert comment in install and comment + "$/,+1d" in uninstall
+    assert "rm -rf /home/admin/smart-led" in uninstall
+
+
+def test_the_general_install_never_installs_it():
     setup = (ROOT / "schoolair_setup.sh").read_text()
-    assert re.search(r"for svc in .*schoolair-smart-led\.service", setup)
-    assert "systemctl enable schoolair-smart-led.service" in setup
-    block = setup[setup.index("The flower's smart LED"):]
+    assert not re.search(r"for svc in .*schoolair-smart-led", setup)
+    assert "systemctl enable schoolair-smart-led" not in setup
+    assert "dtparam=spi=on" not in setup and "core_freq=250" not in setup
+    assert "smart-led" not in (ROOT / "detect_flower.sh").read_text()
+    assert not (ROOT / "smart_led.py").exists() and not (ROOT / "deploy/schoolair-smart-led.service").exists()
+    assert 'rm -rf "${SCHOOLAIR_DIR}/extensions"' in setup
+
+
+def test_an_update_takes_back_what_2_3_42_added_unless_installed_on_purpose():
+    setup = (ROOT / "schoolair_setup.sh").read_text()
+    block = setup[setup.index("2.3.42 put the smart LED"):]
     block = block[:block.index("\nfi\n") + 4]
-    assert "/etc/schoolair-flower-fitted" in block
-    assert '"dtparam=spi=on"' in block and '"core_freq=250"' in block
-    # after detect_flower.sh has decided whether a flower is fitted
-    assert setup.index('bash "${SCHOOLAIR_DIR}/detect_flower.sh"') < setup.index("The flower's smart LED")
+    assert block.lstrip("# ").startswith("2.3.42") and "if [ ! -d /home/admin/smart-led ]" in block
+    assert "rm -f /etc/systemd/system/schoolair-smart-led.service" in block
+    assert "steady SPI clock$/,+1d" in block
 
 
-def test_detect_flower_starts_and_stops_it():
-    script = (ROOT / "detect_flower.sh").read_text()
-    fitted = script[script.index('touch "$FLOWER_MARKER"'):script.index("elif")]
-    gone = script[script.index('rm -f "$FLOWER_MARKER"'):]
-    assert "start --no-block schoolair-smart-led.service" in fitted
-    assert "stop --no-block schoolair-smart-led.service" in gone
+def test_the_image_never_carries_it():
+    script = (ROOT / "prepare_image.sh").read_text()
+    assert 'rm -rf "${ADMIN_HOME}/smart-led"' in script
+    assert "rm -f /etc/systemd/system/schoolair-smart-led.service" in script
+    assert 'rm -rf "${SCHOOLAIR_DIR}/extensions"' in script
 
 
 def test_patterns_are_precomputed_one_cycle_long():

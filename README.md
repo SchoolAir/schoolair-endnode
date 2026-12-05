@@ -189,7 +189,6 @@ setup serve every model. Nothing is configured by hand, and no jumpers are used.
 | Sensor: SEN63C or SEN65 | `detect_unit_type.sh` asks the sensor for its product name over I2C (via `sen6x_read`) | `/etc/schoolair-unit-type`: `indoor` (SEN63C) or `outdoor` (SEN65) |
 | Wilting flower | `detect_flower.sh` looks for the stepper's ULN2003 driver board on GPIO17/27/22/23 (below) | `/etc/schoolair-flower-fitted` present or absent |
 | Status light | Not detected: assumed present on every indoor unit without a flower (below) | `schoolair-led.service` drives GPIO24 |
-| Flower's smart LED (on trial, 2.3.42) | Not detected: assumed on flower units; a WS2812 can't answer back | `schoolair-smart-led.service` draws it over SPI on GPIO10 (pin 19); setup adds `dtparam=spi=on` and `core_freq=250` to config.txt (`smart_led.py`) |
 
 **Flower.** Each ULN2003 input has about 13 kΩ to ground. With the Pi's pull-up
 on, a pin wired to the board reads low (about 0.7 V, too little to move the

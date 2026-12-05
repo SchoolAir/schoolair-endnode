@@ -123,6 +123,19 @@ if [ -e /etc/systemd/system/schoolair-sound.service ] || [ -d "${ADMIN_HOME}/sou
     sudo systemctl daemon-reload
     ok "microphone experiment removed (schoolair-sound)"
 fi
+# The smart LED is an extension too (Martin 2026-12-05): its files, service
+# and the config.txt lines its install.sh adds, plus the extensions folder.
+if [ -e /etc/systemd/system/schoolair-smart-led.service ] || [ -d "${ADMIN_HOME}/smart-led" ]; then
+    sudo systemctl disable --now schoolair-smart-led.service 2>/dev/null || true
+    sudo rm -f /etc/systemd/system/schoolair-smart-led.service /etc/schoolair-smart-led
+    rm -rf "${ADMIN_HOME}/smart-led"
+    sudo systemctl daemon-reload
+    ok "smart LED extension removed"
+fi
+for f in /boot/firmware/config.txt /boot/config.txt; do
+    [ -f "$f" ] && sudo sed -i -e '/^# SchoolAir smart LED: SPI on GPIO10$/,+1d' -e '/^# SchoolAir smart LED: steady SPI clock$/,+1d' "$f"
+done
+rm -rf "${SCHOOLAIR_DIR}/extensions"
 
 # ── 4. nginx: ensure disabled so wizard owns port 80 on first boot ────────────
 step "Resetting nginx to disabled"

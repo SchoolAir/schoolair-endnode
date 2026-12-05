@@ -1,15 +1,15 @@
 [Unit]
 Description=SchoolAir: the flower's smart status LED (WS2812 on SPI, GPIO10)
+# Extension (extensions/smart-led/install.sh), not part of the release.
 # Flower units only, where the plain LED (schoolair-led.service) stays off.
 # This one sends its pulses with the SPI hardware, not pigpiod, so it never
-# touches the stepper's waves (smart_led.py, header). Started at boot, and by
-# detect_flower.sh when it first finds the flower.
+# touches the stepper's waves (smart_led.py, header).
 ConditionPathExists=/etc/schoolair-unit-type
 ConditionPathExists=/etc/schoolair-flower-fitted
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 -u /home/admin/schoolair/smart_led.py
+ExecStart=/usr/bin/python3 -u /home/admin/smart-led/smart_led.py
 Restart=on-failure
 RestartSec=2
 User=root
