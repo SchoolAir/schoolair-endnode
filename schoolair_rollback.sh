@@ -39,6 +39,10 @@ ROLLED_BACK_FILE="${SCHOOLAIR_ROLLED_BACK_FILE:-/var/lib/schoolair/dev-update-ro
 # PR #6, which deletes the file). On the card, not /run: it must outlive the
 # reboot. Written only where the flower is installed.
 FLOWER_ROLLBACK_FLAG="${FLOWER_ROLLBACK_FLAG:-/home/admin/flower/rolled-back}"
+# The app rewrites this after every sensor read (state.py): a fresh copy means
+# the new version runs. How a flower that isn't registered (it uploads
+# nothing) confirms its update; see "confirm" below.
+LATEST_READING_FILE="${SCHOOLAIR_LATEST_READING_FILE:-/run/schoolair/latest.json}"
 LOG_TAG="[schoolair-rollback]"
 
 log() { echo "${LOG_TAG} $*"; }
@@ -156,6 +160,23 @@ do_check() {
     now="$(date +%s)"
     if [ "${deadline%.*}" -gt "$now" ] 2>/dev/null; then
         return 0   # services look healthy and still within the confirmation window
+    fi
+    # "confirm": "local" (written by schoolair_setup.sh when the flower has no
+    # upload token): no upload can ever confirm it, so a healthy deadline (the
+    # services were checked above) plus a sensor reading taken by the new
+    # version confirms it here. Without this every update of an unregistered
+    # flower, the golden-image ones included, rolled itself back.
+    if [ "$(pj "print(d.get('confirm', 'upload'))")" = "local" ]; then
+        local armed reading_at
+        armed="$(pj "print(int(d.get('armed_at', 0)))" || echo 0)"
+        reading_at="$(date -r "$LATEST_READING_FILE" +%s 2>/dev/null || echo 0)"
+        if [ "${reading_at:-0}" -gt "${armed:-0}" ] 2>/dev/null; then
+            rm -f "$PENDING_FILE"
+            log "Update confirmed on the flower (not registered: healthy services and a fresh reading) — watchdog disarmed."
+            return 0
+        fi
+        rollback_from_check "Update not confirmed: no sensor reading from the new version by its deadline — rolling back."
+        return 0
     fi
     rollback_from_check "Update was never confirmed by a successful upload within its deadline — rolling back."
 }

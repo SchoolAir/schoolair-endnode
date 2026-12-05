@@ -426,3 +426,73 @@ def test_check_rollback_claims_the_pending_file_and_cleans_up(sandbox):
     assert "1.0.1" in (sandbox.tmp_path / "rolled-back-versions").read_text()
     assert not sandbox.pending_file.exists()
     assert not Path(str(sandbox.pending_file) + ".rolling-back").exists()
+
+
+# ── "confirm": "local" — flowers that aren't registered upload nothing ───────
+
+def _local_pending(sandbox, reading_age_s: "float | None", deadline_offset_seconds: float = -10):
+    """A pending file written for an unregistered flower, armed 45 min ago, and
+    (optionally) a latest.json last rewritten reading_age_s ago."""
+    sandbox.write_pending(deadline_offset_seconds)
+    pending = json.loads(sandbox.pending_file.read_text())
+    pending.update({"confirm": "local", "armed_at": time.time() - 2700})
+    sandbox.pending_file.write_text(json.dumps(pending))
+    reading = sandbox.tmp_path / "latest.json"
+    sandbox.env["SCHOOLAIR_LATEST_READING_FILE"] = str(reading)
+    if reading_age_s is not None:
+        reading.write_text("{}")
+        t = time.time() - reading_age_s
+        os.utime(reading, (t, t))
+
+
+def test_unregistered_flower_with_a_fresh_reading_keeps_its_update(sandbox):
+    target = sandbox.tmp_path / "app" / "version.txt"
+    target.parent.mkdir(parents=True)
+    sandbox.back_up(target, "OLD")
+    target.write_text("NEW")
+    _local_pending(sandbox, reading_age_s=60)
+
+    result = sandbox.run("--check")
+
+    assert result.returncode == 0, result.stderr
+    assert target.read_text() == "NEW"
+    assert not sandbox.pending_file.exists()
+    assert "confirmed on the flower" in result.stdout
+
+
+def test_unregistered_flower_without_a_new_reading_rolls_back(sandbox):
+    target = sandbox.tmp_path / "app" / "version.txt"
+    target.parent.mkdir(parents=True)
+    sandbox.back_up(target, "OLD")
+    target.write_text("NEW")
+    _local_pending(sandbox, reading_age_s=3600)        # older than the update
+
+    result = sandbox.run("--check")
+
+    assert target.read_text() == "OLD"
+    assert not sandbox.pending_file.exists()
+
+
+def test_unregistered_flower_still_waits_before_its_deadline(sandbox):
+    _local_pending(sandbox, reading_age_s=60, deadline_offset_seconds=600)
+    sandbox.run("--check")
+    assert sandbox.pending_file.exists()
+
+
+def test_unregistered_flower_with_a_crashing_service_rolls_back_at_once(sandbox):
+    target = sandbox.tmp_path / "app" / "version.txt"
+    target.parent.mkdir(parents=True)
+    sandbox.back_up(target, "OLD")
+    target.write_text("NEW")
+    _local_pending(sandbox, reading_age_s=60, deadline_offset_seconds=600)
+    sandbox.set_unhealthy("schoolair.service")
+
+    sandbox.run("--check")
+
+    assert target.read_text() == "OLD"
+
+
+def test_setup_chooses_local_confirmation_only_without_an_upload_token():
+    setup = (Path(__file__).resolve().parent.parent / "schoolair_setup.sh").read_text()
+    assert "if grep -qs '^NEW_AUTH_TOKEN=..*' \"${SCHOOLAIR_DIR}/.env\"; then _CONFIRM_BY=upload; else _CONFIRM_BY=local; fi" in setup
+    assert "'confirm': '${_CONFIRM_BY}'" in setup and "'armed_at': time.time()" in setup

@@ -1,0 +1,12 @@
+[Unit]
+Description=SchoolAir: hourly look at whether tonight is this flower's update night (stable flowers)
+
+[Timer]
+# Every hour, at a random minute: nightly_update.py decides (its night hour,
+# the rollout day, overdue flowers outside school hours).
+OnBootSec=15min
+OnUnitActiveSec=1h
+RandomizedDelaySec=50min
+
+[Install]
+WantedBy=timers.target

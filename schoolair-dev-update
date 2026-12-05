@@ -3,7 +3,7 @@
 #
 # Units carry a channel in /etc/schoolair-channel: "dev" (the bench unit) or
 # "stable" (school units; also the default when the file is missing). Stable
-# units update only when the server raises SCHOOLAIR_MIN_VERSION. Dev units
+# units update at night on rollout.json's schedule (nightly_update.py). Dev units
 # run this once an hour (deploy/schoolair-dev-update.timer): it reads the
 # VERSION on the dev branch on GitHub and, when that is newer than the
 # installed one, runs schoolair-update, which on a dev unit installs from the

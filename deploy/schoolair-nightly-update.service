@@ -1,0 +1,10 @@
+[Unit]
+Description=SchoolAir: update from main at night when this flower's rollout day has come (stable flowers)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -u /home/admin/schoolair/nightly_update.py
+StandardOutput=journal
+StandardError=journal

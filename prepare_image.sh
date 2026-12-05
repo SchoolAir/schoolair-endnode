@@ -97,6 +97,10 @@ ok "config/mqtt-server.json removed (broker login)"
 # every new card must start on.
 sudo rm -f /etc/schoolair-channel
 ok "/etc/schoolair-channel removed (clones start on stable)"
+# The update history and time zone are this unit's, not a clone's.
+sudo rm -f /var/lib/schoolair/update-due.json /var/lib/schoolair/update-pending.json \
+    /var/lib/schoolair/dev-update-rolled-back /etc/schoolair-timezone
+ok "update history and time zone removed (clones start on Europe/Madrid)"
 # Indoor or outdoor: each clone checks its own sensor at first boot
 # (first_boot.sh → detect_unit_type.sh).
 sudo rm -f /etc/schoolair-unit-type

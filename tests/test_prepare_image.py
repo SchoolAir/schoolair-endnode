@@ -76,3 +76,9 @@ def test_no_way_in_over_ssh_on_the_public_image():
     assert "PasswordAuthentication no" in SCRIPT and "00-schoolair.conf" in SCRIPT
     assert "systemctl disable ssh.service ssh.socket" in SCRIPT
     assert removed("/boot/firmware/ssh")
+
+
+def test_clones_start_without_this_units_update_history():
+    for path in ("/var/lib/schoolair/update-due.json", "/var/lib/schoolair/update-pending.json",
+                 "/var/lib/schoolair/dev-update-rolled-back", "/etc/schoolair-timezone"):
+        assert path in SCRIPT, path

@@ -34,6 +34,25 @@ curl -sSL ... | sudo ADMIN_USER=pi bash
 
 ### OTA updates — already-deployed Pis
 
+**Since 2.3.44, stable flowers update themselves at night from GitHub**
+(`nightly_update.py`, run hourly by `schoolair-nightly-update.timer`), registered
+or not. Oded's server, which set `SCHOOLAIR_MIN_VERSION`, is gone. To release:
+
+1. Bump `VERSION` in `jobs/ingest.py`, and set `rollout.json` to the same version
+   with today's date: `{"version": "2.4.0", "start": "2026-12-20", "days": 7, "paused": false}`.
+2. Merge to `main`. Each flower updates on its own day of the 7
+   (`start` + hash(unit id) % 7), in its own hour between 01:00 and 05:00 local time
+   (`/etc/schoolair-timezone`, else Europe/Madrid).
+3. Something wrong? Set `"paused": true` in `rollout.json` on `main`: flowers that
+   haven't updated yet stop at once.
+
+A flower switched off at night that has been due for 7 days updates at its next
+check outside school hours (weekends, weekdays before 07:00 or from 17:00).
+An unregistered flower can't confirm an update by uploading, so its rollback
+watchdog confirms it on the flower itself: healthy services and a fresh reading.
+
+The server route below still works where a server sends `update_available`.
+
 Once a Pi is registered and in the field, the server can push an update without
 physical access. Set `SCHOOLAIR_MIN_VERSION` on the server to the new target
 version — every Pi will self-update within its next drain cycle (≤ 30 min during
@@ -62,7 +81,7 @@ SCHOOLAIR_MIN_VERSION=2.1.0
 
 | Channel | Units | Installs from | Updated when |
 |---|---|---|---|
-| `stable` (default, file absent) | schools | `main` | the server's `SCHOOLAIR_MIN_VERSION` is raised |
+| `stable` (default, file absent) | schools | `main` | its night on `rollout.json`'s schedule (above), or a server's `update_available` |
 | `dev` | the bench unit | `dev` | `schoolair-dev-update` finds a newer `VERSION` on the `dev` branch: it runs from `schoolair-dev-update.timer` every hour and installs it, without anyone running the update by hand |
 
 Both use the same `schoolair-update` and the same 40-minute rollback watchdog.

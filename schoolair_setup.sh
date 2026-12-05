@@ -809,7 +809,7 @@ ok "sudoers: ${ADMIN_USER} may start schoolair-wizard / run schoolair-update wit
 step "15 / systemd services"
 DEPLOY_DIR="${SCHOOLAIR_DIR}/deploy"
 
-for svc in sen6x.service schoolair.service schoolair-wizard.service schoolair-ble.service schoolair-launcher.service schoolair-netwatch.service schoolair-pigpio-setup.service schoolair-detect-hardware.service schoolair-hardware-check.service schoolair-led.service schoolair-update-watchdog.service schoolair-update-watchdog.timer schoolair-dev-update.service schoolair-dev-update.timer schoolair-mqtt.service schoolair-pigpio-watch.service; do
+for svc in sen6x.service schoolair.service schoolair-wizard.service schoolair-ble.service schoolair-launcher.service schoolair-netwatch.service schoolair-pigpio-setup.service schoolair-detect-hardware.service schoolair-hardware-check.service schoolair-led.service schoolair-update-watchdog.service schoolair-update-watchdog.timer schoolair-dev-update.service schoolair-dev-update.timer schoolair-nightly-update.service schoolair-nightly-update.timer schoolair-mqtt.service schoolair-pigpio-watch.service; do
     if [ -f "${DEPLOY_DIR}/${svc}" ]; then
         install_with_backup "${DEPLOY_DIR}/${svc}" "/etc/systemd/system/${svc}"
         ok "${svc} installed"
@@ -1003,6 +1003,10 @@ systemctl start  schoolair-update-watchdog.timer 2>/dev/null || true
 # Hourly dev-branch check; the script exits at once on a stable unit.
 systemctl enable schoolair-dev-update.timer 2>/dev/null || true
 systemctl start  schoolair-dev-update.timer 2>/dev/null || true
+# Stable flowers: the nightly look at main (nightly_update.py; it does nothing
+# on dev-channel flowers, which have the hourly check above).
+systemctl enable schoolair-nightly-update.timer 2>/dev/null || true
+systemctl start  schoolair-nightly-update.timer 2>/dev/null || true
 ok "Services enabled"
 
 if [[ "$MODE" == "--update" ]]; then
@@ -1167,6 +1171,11 @@ if [[ "$MODE" == "--update" ]]; then
         # files in it regardless of which one wrote it.
         mkdir -p /var/lib/schoolair
         chown "${ADMIN_USER}:${ADMIN_USER}" /var/lib/schoolair
+        # A flower that isn't registered uploads nothing, so no upload can
+        # confirm its update (every image flower until registration ships).
+        # It is confirmed on the flower itself instead: services healthy and a
+        # fresh sensor reading by the deadline (schoolair_rollback.sh --check).
+        if grep -qs '^NEW_AUTH_TOKEN=..*' "${SCHOOLAIR_DIR}/.env"; then _CONFIRM_BY=upload; else _CONFIRM_BY=local; fi
         python3 -c "
 import json, time
 json.dump(
@@ -1174,6 +1183,8 @@ json.dump(
         'from_version': '${_PRE_UPDATE_VERSION}',
         'to_version': '${_NEW_VERSION}',
         'deadline': time.time() + 2400,
+        'armed_at': time.time(),
+        'confirm': '${_CONFIRM_BY}',
         'watched': '${_WATCHED}'.split(),
         'restart_baseline': {
             'sen6x.service': ${_NOW_SEN6X},
@@ -1184,7 +1195,11 @@ json.dump(
     open('/var/lib/schoolair/update-pending.json', 'w'),
 )
 "
-        ok "Rollback watchdog armed — v${_PRE_UPDATE_VERSION} → v${_NEW_VERSION} must be confirmed by a successful upload within 40 min or it auto-reverts"
+        if [ "$_CONFIRM_BY" = upload ]; then
+            ok "Rollback watchdog armed — v${_PRE_UPDATE_VERSION} → v${_NEW_VERSION} must be confirmed by a successful upload within 40 min or it auto-reverts"
+        else
+            ok "Rollback watchdog armed — v${_PRE_UPDATE_VERSION} → v${_NEW_VERSION} (not registered): healthy services and a fresh reading within 40 min, or it auto-reverts"
+        fi
     else
         ok "Version unchanged (v${_NEW_VERSION}) — no rollback watchdog needed"
     fi
