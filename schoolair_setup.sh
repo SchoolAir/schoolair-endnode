@@ -10,7 +10,7 @@
 #
 # What this script does:
 #   0.  Pre-flight checks
-#   1.  Hostname  →  schoolair-YYMDD-XXXX  (skipped if already set; M = hex month)
+#   1.  Hostname  →  schoolair-<sticker ID>, e.g. schoolair-6hccr  (skipped if already set)
 #   2.  System packages
 #   3.  Clone SchoolAir repo  →  ~/schoolair/  (preserves .env on re-runs)
 #   4.  Python dependencies
@@ -277,7 +277,9 @@ if [[ "$MODE" == "setup" ]]; then
     chmod +x "$_SET_HN_TMP"
     ok "set_hostname.sh fetched from GitHub"
     CURRENT_HN=$(hostname)
-    if [[ "$CURRENT_HN" == schoolair-[0-9]* ]]; then
+    # Already named: schoolair-YYMDD-XXXX (before 2.3.41) or schoolair-<sticker ID>.
+    # A sticker ID may start with a letter, so both forms are checked.
+    if [[ "$CURRENT_HN" == schoolair-[0-9]* || "$CURRENT_HN" =~ ^schoolair-[0-9a-hjkmnp-tv-z]{5}$ ]]; then
         ok "Hostname already set: ${CURRENT_HN}  (not regenerated)"
         _HN_FILE=$(cat /etc/hostname 2>/dev/null | tr -d '[:space:]')
         if [ "$_HN_FILE" != "$CURRENT_HN" ]; then
@@ -345,8 +347,12 @@ step "2b / SD card longevity"
 # order across both directories, so 00-schoolair.conf lost to it (found on the
 # bench after 2.3.21: /var/log/journal stayed empty).
 mkdir -p /etc/systemd/journald.conf.d /var/log/journal
-rm -f /etc/systemd/journald.conf.d/00-schoolair.conf
-cat > /etc/systemd/journald.conf.d/90-schoolair.conf << 'EOF'
+JOURNALD_CHANGED=0
+if [[ -e /etc/systemd/journald.conf.d/00-schoolair.conf ]]; then
+    rm -f /etc/systemd/journald.conf.d/00-schoolair.conf
+    JOURNALD_CHANGED=1
+fi
+cat > /etc/systemd/journald.conf.d/90-schoolair.conf.new << 'EOF'
 [Journal]
 Storage=persistent
 SystemMaxUse=64M
@@ -359,7 +365,21 @@ EOF
 # Ownership and ACLs journald expects on /var/log/journal (the admin user keeps
 # read access through the systemd-journal group this grants).
 systemd-tmpfiles --create --prefix /var/log/journal 2>/dev/null || true
-systemctl restart systemd-journald 2>/dev/null || true
+if cmp -s /etc/systemd/journald.conf.d/90-schoolair.conf.new /etc/systemd/journald.conf.d/90-schoolair.conf; then
+    rm -f /etc/systemd/journald.conf.d/90-schoolair.conf.new
+else
+    mv /etc/systemd/journald.conf.d/90-schoolair.conf.new /etc/systemd/journald.conf.d/90-schoolair.conf
+    JOURNALD_CHANGED=1
+fi
+# Restart journald only when its settings changed. A restart on every update
+# cut the running flower service off from the journal: after the restarts at
+# 01:26 and 02:30 on 2026-11-27 (bench .242) its log lines stopped being kept
+# until the flower itself restarted (flower-agent). So when a restart is
+# needed, the long-running services that log to the journal restart after it.
+if [[ "$JOURNALD_CHANGED" == 1 ]]; then
+    systemctl restart systemd-journald 2>/dev/null || true
+    JOURNALD_RESTARTED=1
+fi
 # A restart alone keeps writing to /run: journald moves to /var/log/journal only
 # when asked to flush, which systemd-journal-flush.service does at boot. Without
 # this a unit stayed RAM-only from the update until its next reboot (seen on a
@@ -448,15 +468,15 @@ _PRE_UPDATE_VERSION=""
     && _PRE_UPDATE_VERSION="$(grep -m1 '^VERSION' "${SCHOOLAIR_DIR}/jobs/ingest.py" | sed -nE 's/.*"([^"]+)".*/\1/p')"
 # Device-local state that lives in the app directory but is also tracked in the
 # repo as a default: config/settings.json (this device's upload offset
-# drain_jitter_seconds, ntp_clock_corrected, the server-pushed active window)
-# and config/criteria.json (the server-pushed alert criteria). Copying the repo
-# over them on every update drew a fresh random upload offset (undoing the
-# stagger across devices), dropped ntp_clock_corrected, and put the window and
-# criteria back to the repo defaults until the server sent them again. They are
-# kept like .env. install_dir_with_backup's backup still holds them, so a
+# drain_jitter_seconds, ntp_clock_corrected, the server-pushed active window).
+# Copying the repo over it on every update drew a fresh random upload offset
+# (undoing the stagger across devices), dropped ntp_clock_corrected, and put
+# the window back to the repo default until the server sent it again. It is
+# kept like .env. (criteria.json, the old server's alert thresholds, is no
+# longer used since 2.3.38.) install_dir_with_backup's backup still holds them, so a
 # rollback restores them too; a fresh install gets the repo defaults.
 DEVICE_CONFIG_KEEP="$(mktemp -d)"
-for f in settings.json criteria.json; do
+for f in settings.json; do
     if [ -f "${SCHOOLAIR_DIR}/config/${f}" ]; then
         cp -p "${SCHOOLAIR_DIR}/config/${f}" "${DEVICE_CONFIG_KEEP}/${f}"
     fi
@@ -471,13 +491,16 @@ else
     cp "${SCHOOLAIR_DIR}/.env.example" "${SCHOOLAIR_DIR}/.env"
     ok "App deployed + .env created from .env.example"
 fi
-for f in settings.json criteria.json; do
+for f in settings.json; do
     if [ -f "${DEVICE_CONFIG_KEEP}/${f}" ]; then
         mv "${DEVICE_CONFIG_KEEP}/${f}" "${SCHOOLAIR_DIR}/config/${f}"
         ok "config/${f} kept (device's own copy)"
     fi
 done
 rm -rf "$DEVICE_CONFIG_KEEP"
+# extensions/ (smart LED, sound commands) are installed by hand from the repo,
+# never by setup: they don't belong in the app directory, or in a card image.
+rm -rf "${SCHOOLAIR_DIR}/extensions"
 chown -R "${ADMIN_USER}:${ADMIN_USER}" "$SCHOOLAIR_DIR"
 rm -rf "$REPO_DIR"
 
@@ -786,7 +809,7 @@ ok "sudoers: ${ADMIN_USER} may start schoolair-wizard / run schoolair-update wit
 step "15 / systemd services"
 DEPLOY_DIR="${SCHOOLAIR_DIR}/deploy"
 
-for svc in sen6x.service schoolair.service schoolair-wizard.service schoolair-ble.service schoolair-launcher.service schoolair-netwatch.service schoolair-pigpio-setup.service schoolair-detect-hardware.service schoolair-hardware-check.service schoolair-led.service schoolair-update-watchdog.service schoolair-update-watchdog.timer schoolair-dev-update.service schoolair-dev-update.timer; do
+for svc in sen6x.service schoolair.service schoolair-wizard.service schoolair-ble.service schoolair-launcher.service schoolair-netwatch.service schoolair-pigpio-setup.service schoolair-detect-hardware.service schoolair-hardware-check.service schoolair-led.service schoolair-update-watchdog.service schoolair-update-watchdog.timer schoolair-dev-update.service schoolair-dev-update.timer schoolair-nightly-update.service schoolair-nightly-update.timer schoolair-mqtt.service schoolair-pigpio-watch.service; do
     if [ -f "${DEPLOY_DIR}/${svc}" ]; then
         install_with_backup "${DEPLOY_DIR}/${svc}" "/etc/systemd/system/${svc}"
         ok "${svc} installed"
@@ -864,6 +887,25 @@ if [ -f /boot/firmware/config.txt ] && grep -q '^gpio=24=op,dh' /boot/firmware/c
     ok "config.txt: removed obsolete full-brightness LED line"
 fi
 
+# 2.3.42 put the smart LED in the firmware itself, on flower units; it is an
+# extension now (extensions/smart-led, Martin 2026-12-05). Take back what that
+# version added, unless the extension has been installed on purpose
+# (/home/admin/smart-led).
+if [ ! -d /home/admin/smart-led ]; then
+    if [ -e /etc/systemd/system/schoolair-smart-led.service ]; then
+        systemctl disable --now schoolair-smart-led.service 2>/dev/null || true
+        rm -f /etc/systemd/system/schoolair-smart-led.service /etc/schoolair-smart-led
+        systemctl daemon-reload
+        ok "smart LED service from 2.3.42 removed (now an extension)"
+    fi
+    for f in /boot/firmware/config.txt /boot/config.txt; do
+        if [ -f "$f" ] && grep -q '^# SchoolAir smart LED: ' "$f"; then
+            sed -i -e '/^# SchoolAir smart LED: SPI on GPIO10$/,+1d' -e '/^# SchoolAir smart LED: steady SPI clock$/,+1d' "$f"
+            ok "config.txt: smart LED lines from 2.3.42 removed (from the next boot)"
+        fi
+    done
+fi
+
 # Housekeeping jobs (apt, fstrim, ...) run right after boot on a Pi Zero W and
 # fight the app for the single core — run them at idle priority. See
 # deploy/lowprio.conf.
@@ -938,6 +980,13 @@ systemctl enable sen6x.service
 systemctl enable schoolair-first-boot.service 2>/dev/null || true
 systemctl enable schoolair-card-config.service 2>/dev/null || true
 systemctl enable schoolair-card-label.service 2>/dev/null || true
+# The MQTT feed (mqtt_publish.py). On everywhere unless the unit's .env says
+# MQTT_ENABLED=0; the default in-house broker is only used where its name
+# resolves to a private address (Can Picard's LAN), so elsewhere it just waits.
+systemctl enable schoolair-mqtt.service 2>/dev/null || true
+# The trap for the flower's mid-move aborts (pigpio_watch.py): logs who connects
+# to pigpiod. Enabled everywhere, but it only starts where a flower is fitted.
+systemctl enable schoolair-pigpio-watch.service 2>/dev/null || true
 systemctl enable schoolair-pigpio-setup.service 2>/dev/null || true
 systemctl enable schoolair-led.service 2>/dev/null || true
 systemctl enable schoolair-detect-hardware.service 2>/dev/null || true
@@ -954,6 +1003,10 @@ systemctl start  schoolair-update-watchdog.timer 2>/dev/null || true
 # Hourly dev-branch check; the script exits at once on a stable unit.
 systemctl enable schoolair-dev-update.timer 2>/dev/null || true
 systemctl start  schoolair-dev-update.timer 2>/dev/null || true
+# Stable flowers: the nightly look at main (nightly_update.py; it does nothing
+# on dev-channel flowers, which have the hourly check above).
+systemctl enable schoolair-nightly-update.timer 2>/dev/null || true
+systemctl start  schoolair-nightly-update.timer 2>/dev/null || true
 ok "Services enabled"
 
 if [[ "$MODE" == "--update" ]]; then
@@ -1009,12 +1062,18 @@ if [[ "$MODE" == "--update" ]]; then
     systemctl restart schoolair-led.service      || warn "schoolair-led.service restart failed"
     systemctl restart sen6x.service           || warn "sen6x.service restart failed"
     systemctl restart schoolair.service       || warn "schoolair.service restart failed"
+    # New mqtt_publish.py code or .env settings only take effect on restart.
+    # Exits 0 at once on units where MQTT is turned off, so this is cheap there.
+    systemctl restart schoolair-mqtt.service  || warn "schoolair-mqtt.service restart failed"
+    # Never a pigpio client, so safe to restart mid-move; skipped on units without a flower.
+    systemctl restart schoolair-pigpio-watch.service || warn "schoolair-pigpio-watch.service restart failed"
     # New flower code only takes effect on restart; same wait as for pigpiod.
     # restart, not try-restart: on the update that first installs the flower it
     # isn't running yet, and try-restart left it stopped until the next reboot.
     # Its drop-in's conditions still keep it off where no flower is fitted (an
     # unmet condition skips the start; it is not a failure).
-    if [ "$FLOWER_CHANGED" = 1 ]; then
+    # Also after a journald restart (step 2b), or its log lines are not kept.
+    if [ "$FLOWER_CHANGED" = 1 ] || [ "${JOURNALD_RESTARTED:-0}" = 1 ]; then
         wait_for_flower_move
         systemctl restart schoolair-flower.service || warn "schoolair-flower.service restart failed"
     fi
@@ -1112,6 +1171,11 @@ if [[ "$MODE" == "--update" ]]; then
         # files in it regardless of which one wrote it.
         mkdir -p /var/lib/schoolair
         chown "${ADMIN_USER}:${ADMIN_USER}" /var/lib/schoolair
+        # A flower that isn't registered uploads nothing, so no upload can
+        # confirm its update (every image flower until registration ships).
+        # It is confirmed on the flower itself instead: services healthy and a
+        # fresh sensor reading by the deadline (schoolair_rollback.sh --check).
+        if grep -qs '^NEW_AUTH_TOKEN=..*' "${SCHOOLAIR_DIR}/.env"; then _CONFIRM_BY=upload; else _CONFIRM_BY=local; fi
         python3 -c "
 import json, time
 json.dump(
@@ -1119,6 +1183,8 @@ json.dump(
         'from_version': '${_PRE_UPDATE_VERSION}',
         'to_version': '${_NEW_VERSION}',
         'deadline': time.time() + 2400,
+        'armed_at': time.time(),
+        'confirm': '${_CONFIRM_BY}',
         'watched': '${_WATCHED}'.split(),
         'restart_baseline': {
             'sen6x.service': ${_NOW_SEN6X},
@@ -1129,7 +1195,11 @@ json.dump(
     open('/var/lib/schoolair/update-pending.json', 'w'),
 )
 "
-        ok "Rollback watchdog armed — v${_PRE_UPDATE_VERSION} → v${_NEW_VERSION} must be confirmed by a successful upload within 40 min or it auto-reverts"
+        if [ "$_CONFIRM_BY" = upload ]; then
+            ok "Rollback watchdog armed — v${_PRE_UPDATE_VERSION} → v${_NEW_VERSION} must be confirmed by a successful upload within 40 min or it auto-reverts"
+        else
+            ok "Rollback watchdog armed — v${_PRE_UPDATE_VERSION} → v${_NEW_VERSION} (not registered): healthy services and a fresh reading within 40 min, or it auto-reverts"
+        fi
     else
         ok "Version unchanged (v${_NEW_VERSION}) — no rollback watchdog needed"
     fi
@@ -1178,6 +1248,9 @@ chk "sen6x.service enabled"              systemctl is-enabled sen6x.service
 chk "schoolair-first-boot enabled"        systemctl is-enabled schoolair-first-boot.service
 chk "schoolair-card-config enabled"       systemctl is-enabled schoolair-card-config.service
 chk "schoolair-card-label enabled"        systemctl is-enabled schoolair-card-label.service
+chk "schoolair-mqtt enabled"              systemctl is-enabled schoolair-mqtt.service
+chk "schoolair-pigpio-watch enabled"     systemctl is-enabled schoolair-pigpio-watch.service
+chk "paho-mqtt importable"                "${SCHOOLAIR_DIR}/.venv/bin/python" -c "import paho.mqtt.client"
 chk "schoolair_rollback.sh executable"    test -x "${ADMIN_HOME}/schoolair_rollback.sh"
 chk "update-watchdog timer enabled"       systemctl is-enabled schoolair-update-watchdog.timer
 chk "nginx proxies to ${TELEMETRY_PORT}"  grep -q "${TELEMETRY_PORT}" /etc/nginx/sites-available/default

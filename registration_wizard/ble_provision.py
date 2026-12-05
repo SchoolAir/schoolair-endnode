@@ -72,6 +72,7 @@ APP_PATH     = "/org/schoolair/ble"
 AGENT_PATH   = APP_PATH + "/agent"
 
 DEVICE_NAME  = f"SchoolAir-{device_identity.short_id()}"
+UNIT_ID      = device_identity.unit_id()   # the 10-character ID; "" if the serial is unknown
 CAPABILITIES = improv.CAP_DEVICE_INFO | improv.CAP_WIFI_SCAN  # no LED pattern for Identify yet
 INTERNET_CHECK_TIMEOUT = 10  # seconds
 
@@ -338,6 +339,8 @@ class Provisioner:
 
     def _idle_status(self) -> None:
         about = {"sensor": self.sensor, "wifi": self.wifi}
+        if UNIT_ID:
+            about["unit"] = UNIT_ID      # the install page saves it (flower_stock.unit_code)
         if self.registered_as is None:
             self.status_char.set_value(ble_flow.status_payload("idle", registered=False, **about))
         else:

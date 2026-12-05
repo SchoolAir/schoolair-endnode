@@ -34,6 +34,15 @@ BACKUP_ROOT="${SCHOOLAIR_BACKUP_ROOT:-/var/backups/schoolair-update}"
 BACKUP_MANIFEST="${SCHOOLAIR_BACKUP_MANIFEST:-${BACKUP_ROOT}.manifest}"
 PENDING_FILE="${SCHOOLAIR_PENDING_FILE:-/var/lib/schoolair/update-pending.json}"
 ROLLED_BACK_FILE="${SCHOOLAIR_ROLLED_BACK_FILE:-/var/lib/schoolair/dev-update-rolled-back}"
+# Tells the flower a failed update was rolled back, so it bounces once at its
+# next valid reading ("I'm back and fine"; Martin 2026-11-28, Flower-End-node
+# PR #6, which deletes the file). On the card, not /run: it must outlive the
+# reboot. Written only where the flower is installed.
+FLOWER_ROLLBACK_FLAG="${FLOWER_ROLLBACK_FLAG:-/home/admin/flower/rolled-back}"
+# The app rewrites this after every sensor read (state.py): a fresh copy means
+# the new version runs. How a flower that isn't registered (it uploads
+# nothing) confirms its update; see "confirm" below.
+LATEST_READING_FILE="${SCHOOLAIR_LATEST_READING_FILE:-/run/schoolair/latest.json}"
 LOG_TAG="[schoolair-rollback]"
 
 log() { echo "${LOG_TAG} $*"; }
@@ -64,26 +73,54 @@ restart_services() {
 }
 
 do_restore_now() {
+    # $1: the pending file to read the versions from (--check passes the copy
+    # it claimed; --restore-now uses the live one).
+    local pending_src="${1:-$PENDING_FILE}"
     log "Restoring from backup (immediate)…"
     # Remember the version being reverted, so a dev-channel unit's hourly
     # check (schoolair-dev-update) does not install it again next hour.
-    local to_version
-    to_version="$(python3 -c "import json; print(json.load(open('${PENDING_FILE}')).get('to_version', ''))" 2>/dev/null || true)"
+    local to_version from_version
+    to_version="$(python3 -c "import json; print(json.load(open('${pending_src}')).get('to_version', ''))" 2>/dev/null || true)"
+    from_version="$(python3 -c "import json; print(json.load(open('${pending_src}')).get('from_version', ''))" 2>/dev/null || true)"
     if [ -n "$to_version" ]; then
         mkdir -p "$(dirname "$ROLLED_BACK_FILE")"
         echo "$to_version" >> "$ROLLED_BACK_FILE"
         log "Recorded ${to_version} as rolled back (${ROLLED_BACK_FILE})"
     fi
     restore_from_backup
+    if [ -d "$(dirname "$FLOWER_ROLLBACK_FLAG")" ]; then
+        echo "${to_version:-?} -> ${from_version:-?}" > "$FLOWER_ROLLBACK_FLAG" \
+            && log "Told the flower (${FLOWER_ROLLBACK_FLAG})" \
+            || log "WARNING: could not write ${FLOWER_ROLLBACK_FLAG}"
+    fi
     restart_services
-    rm -f "$PENDING_FILE"
+    rm -f "$PENDING_FILE" "$pending_src"
     log "Restore complete."
 }
 
-do_check() {
-    if [ ! -f "$PENDING_FILE" ]; then
-        return 0   # no update pending confirmation — nothing to do
+# Roll back from --check, unless the update was confirmed meanwhile.
+# jobs/ingest.py confirms an update by deleting the pending file, and that can
+# happen while a check is running: on unit 26a14, 2026-11-28, the confirmation
+# came at 23:00:19 and a check that had started just before read the vanished
+# file as "deadline 0" and rolled a working 2.3.31 back at 23:00:21. So the
+# check reads one copy of the file, and before restoring it claims the file
+# with a rename: if the rename fails, the upload confirmed the update first.
+rollback_from_check() {
+    local claimed="${PENDING_FILE}.rolling-back"
+    if ! mv "$PENDING_FILE" "$claimed" 2>/dev/null; then
+        log "Update was confirmed while checking — not rolling back."
+        return 0
     fi
+    log "$1"
+    do_restore_now "$claimed"
+}
+
+do_check() {
+    # One copy of the pending file for the whole check (see rollback_from_check).
+    local pending
+    pending="$(cat "$PENDING_FILE" 2>/dev/null)" || return 0   # nothing pending
+    [ -n "$pending" ] || return 0
+    pj() { PENDING_JSON="$pending" python3 -c "import json, os; d = json.loads(os.environ['PENDING_JSON']); $1" 2>/dev/null; }
 
     # Active health check, every tick — not just at deadline. Catches a
     # service that crashes later (after the initial post-restart check in
@@ -102,31 +139,46 @@ do_check() {
     # was running before the update); all three for a pending file written
     # before that list existed.
     local svc unhealthy="" baseline now_restarts watched
-    watched="$(python3 -c "import json; print(' '.join(json.load(open('${PENDING_FILE}'))['watched']))" 2>/dev/null)" \
+    watched="$(pj "print(' '.join(d['watched']))")" \
         || watched="sen6x.service schoolair.service schoolair-netwatch.service"
     for svc in $watched; do
         systemctl is-active --quiet "$svc" || unhealthy="${unhealthy} ${svc}(inactive)"
-        baseline="$(python3 -c "import json; print(json.load(open('${PENDING_FILE}')).get('restart_baseline', {}).get('${svc}', 0))" 2>/dev/null || echo 0)"
+        baseline="$(pj "print(d.get('restart_baseline', {}).get('${svc}', 0))" || echo 0)"
         now_restarts="$(systemctl show "$svc" -p NRestarts --value 2>/dev/null || echo 0)"
         if [ "${now_restarts:-0}" -gt "${baseline:-0}" ] 2>/dev/null; then
             unhealthy="${unhealthy} ${svc}(crash-looping)"
         fi
     done
     if [ -n "$unhealthy" ]; then
-        log "Service(s) unhealthy:${unhealthy} — rolling back now, not waiting for the deadline."
-        do_restore_now
+        rollback_from_check "Service(s) unhealthy:${unhealthy} — rolling back now, not waiting for the deadline."
         return 0
     fi
 
     local deadline
-    deadline="$(python3 -c "import json; print(json.load(open('${PENDING_FILE}')).get('deadline', 0))" 2>/dev/null || echo 0)"
+    deadline="$(pj "print(d.get('deadline', 0))" || echo 0)"
     local now
     now="$(date +%s)"
     if [ "${deadline%.*}" -gt "$now" ] 2>/dev/null; then
         return 0   # services look healthy and still within the confirmation window
     fi
-    log "Update was never confirmed by a successful upload within its deadline — rolling back."
-    do_restore_now
+    # "confirm": "local" (written by schoolair_setup.sh when the flower has no
+    # upload token): no upload can ever confirm it, so a healthy deadline (the
+    # services were checked above) plus a sensor reading taken by the new
+    # version confirms it here. Without this every update of an unregistered
+    # flower, the golden-image ones included, rolled itself back.
+    if [ "$(pj "print(d.get('confirm', 'upload'))")" = "local" ]; then
+        local armed reading_at
+        armed="$(pj "print(int(d.get('armed_at', 0)))" || echo 0)"
+        reading_at="$(date -r "$LATEST_READING_FILE" +%s 2>/dev/null || echo 0)"
+        if [ "${reading_at:-0}" -gt "${armed:-0}" ] 2>/dev/null; then
+            rm -f "$PENDING_FILE"
+            log "Update confirmed on the flower (not registered: healthy services and a fresh reading) — watchdog disarmed."
+            return 0
+        fi
+        rollback_from_check "Update not confirmed: no sensor reading from the new version by its deadline — rolling back."
+        return 0
+    fi
+    rollback_from_check "Update was never confirmed by a successful upload within its deadline — rolling back."
 }
 
 case "${1:-}" in

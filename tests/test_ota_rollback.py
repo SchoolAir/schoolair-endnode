@@ -85,6 +85,8 @@ def sandbox(tmp_path, monkeypatch):
     env["SCHOOLAIR_BACKUP_ROOT"] = str(backup_root)
     env["SCHOOLAIR_BACKUP_MANIFEST"] = str(backup_root) + ".manifest"
     env["SCHOOLAIR_PENDING_FILE"] = str(pending_file)
+    env["SCHOOLAIR_ROLLED_BACK_FILE"] = str(tmp_path / "rolled-back-versions")
+    env["FLOWER_ROLLBACK_FLAG"] = str(tmp_path / "flower" / "rolled-back")
     env["PATH"] = f"{bin_dir}:{env['PATH']}"
 
     class Sandbox:
@@ -353,3 +355,144 @@ def test_check_rolls_back_when_a_watched_sen6x_stops(sandbox):
     assert result.returncode == 0, result.stderr
     assert target.read_text() == "GOOD"
     assert not sandbox.pending_file.exists()
+
+
+# ── telling the flower ────────────────────────────────────────────────────────
+
+def test_restore_now_tells_the_flower_what_was_rolled_back(sandbox):
+    (sandbox.tmp_path / "flower").mkdir()
+    sandbox.write_pending(deadline_offset_seconds=3600)
+    result = sandbox.run("--restore-now")
+    assert result.returncode == 0, result.stderr
+    assert (sandbox.tmp_path / "flower" / "rolled-back").read_text().strip() == "1.0.1 -> 1.0.0"
+
+
+def test_restore_now_writes_no_flower_flag_without_a_flower(sandbox):
+    sandbox.write_pending(deadline_offset_seconds=3600)
+    result = sandbox.run("--restore-now")
+    assert result.returncode == 0, result.stderr
+    assert not (sandbox.tmp_path / "flower").exists()
+
+
+def test_deadline_rollback_also_tells_the_flower(sandbox):
+    (sandbox.tmp_path / "flower").mkdir()
+    sandbox.write_pending(deadline_offset_seconds=-1)
+    sandbox.run("--check")
+    assert (sandbox.tmp_path / "flower" / "rolled-back").exists()
+
+
+# ── the confirmation racing a check (unit 26a14, 2026-11-28) ─────────────────
+
+def _confirm_during_check(sandbox):
+    """A systemctl that deletes the pending file the first time it is called,
+    as jobs/ingest.py's confirmation does while a check is running."""
+    bin_dir = Path(sandbox.env["PATH"].split(":")[0])
+    (bin_dir / "systemctl").write_text(f"""#!/usr/bin/env bash
+rm -f "{sandbox.pending_file}"
+[ "$1" = "show" ] && echo 0
+exit 0
+""")
+
+
+@pytest.mark.parametrize("deadline_offset", [600, -10])
+def test_check_does_not_roll_back_an_update_confirmed_while_it_ran(sandbox, deadline_offset):
+    target = sandbox.tmp_path / "app" / "version.txt"
+    target.parent.mkdir(parents=True)
+    sandbox.back_up(target, "OLD")
+    target.write_text("NEW")
+    sandbox.write_pending(deadline_offset_seconds=deadline_offset, watched=list(WATCHED_SERVICES))
+    _confirm_during_check(sandbox)
+
+    result = sandbox.run("--check")
+
+    assert result.returncode == 0, result.stderr
+    assert target.read_text() == "NEW", result.stdout + result.stderr
+    assert not (sandbox.tmp_path / "flower" / "rolled-back").exists()
+    assert not Path(str(sandbox.pending_file) + ".rolling-back").exists()
+
+
+def test_check_rollback_claims_the_pending_file_and_cleans_up(sandbox):
+    target = sandbox.tmp_path / "app" / "version.txt"
+    target.parent.mkdir(parents=True)
+    sandbox.back_up(target, "OLD")
+    target.write_text("NEW")
+    sandbox.write_pending(deadline_offset_seconds=-10)
+    (sandbox.tmp_path / "flower").mkdir()
+
+    result = sandbox.run("--check")
+
+    assert target.read_text() == "OLD"
+    assert (sandbox.tmp_path / "flower" / "rolled-back").read_text().strip() == "1.0.1 -> 1.0.0"
+    assert "1.0.1" in (sandbox.tmp_path / "rolled-back-versions").read_text()
+    assert not sandbox.pending_file.exists()
+    assert not Path(str(sandbox.pending_file) + ".rolling-back").exists()
+
+
+# ── "confirm": "local" — flowers that aren't registered upload nothing ───────
+
+def _local_pending(sandbox, reading_age_s: "float | None", deadline_offset_seconds: float = -10):
+    """A pending file written for an unregistered flower, armed 45 min ago, and
+    (optionally) a latest.json last rewritten reading_age_s ago."""
+    sandbox.write_pending(deadline_offset_seconds)
+    pending = json.loads(sandbox.pending_file.read_text())
+    pending.update({"confirm": "local", "armed_at": time.time() - 2700})
+    sandbox.pending_file.write_text(json.dumps(pending))
+    reading = sandbox.tmp_path / "latest.json"
+    sandbox.env["SCHOOLAIR_LATEST_READING_FILE"] = str(reading)
+    if reading_age_s is not None:
+        reading.write_text("{}")
+        t = time.time() - reading_age_s
+        os.utime(reading, (t, t))
+
+
+def test_unregistered_flower_with_a_fresh_reading_keeps_its_update(sandbox):
+    target = sandbox.tmp_path / "app" / "version.txt"
+    target.parent.mkdir(parents=True)
+    sandbox.back_up(target, "OLD")
+    target.write_text("NEW")
+    _local_pending(sandbox, reading_age_s=60)
+
+    result = sandbox.run("--check")
+
+    assert result.returncode == 0, result.stderr
+    assert target.read_text() == "NEW"
+    assert not sandbox.pending_file.exists()
+    assert "confirmed on the flower" in result.stdout
+
+
+def test_unregistered_flower_without_a_new_reading_rolls_back(sandbox):
+    target = sandbox.tmp_path / "app" / "version.txt"
+    target.parent.mkdir(parents=True)
+    sandbox.back_up(target, "OLD")
+    target.write_text("NEW")
+    _local_pending(sandbox, reading_age_s=3600)        # older than the update
+
+    result = sandbox.run("--check")
+
+    assert target.read_text() == "OLD"
+    assert not sandbox.pending_file.exists()
+
+
+def test_unregistered_flower_still_waits_before_its_deadline(sandbox):
+    _local_pending(sandbox, reading_age_s=60, deadline_offset_seconds=600)
+    sandbox.run("--check")
+    assert sandbox.pending_file.exists()
+
+
+def test_unregistered_flower_with_a_crashing_service_rolls_back_at_once(sandbox):
+    target = sandbox.tmp_path / "app" / "version.txt"
+    target.parent.mkdir(parents=True)
+    sandbox.back_up(target, "OLD")
+    target.write_text("NEW")
+    _local_pending(sandbox, reading_age_s=60, deadline_offset_seconds=600)
+    sandbox.set_unhealthy("schoolair.service")
+
+    sandbox.run("--check")
+
+    assert target.read_text() == "OLD"
+
+
+def test_setup_chooses_local_confirmation_only_without_an_upload_token():
+    setup = (Path(__file__).resolve().parent.parent / "schoolair_setup.sh").read_text()
+    assert "if grep -qs '^NEW_AUTH_TOKEN=..*' \"${SCHOOLAIR_DIR}/.env\"; then _CONFIRM_BY=upload; else _CONFIRM_BY=local; fi" in setup
+    assert "'confirm': '${_CONFIRM_BY}'" in setup and "'armed_at': time.time()" in setup

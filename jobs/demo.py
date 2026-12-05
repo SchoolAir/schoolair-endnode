@@ -22,6 +22,11 @@ cadence resumes. Each transition is logged, and latest.json carries
 "mode": "demo" so the local dashboard and the flower can show it.
 
 settings.json: "demo": {"sample_seconds": 3, "max_minutes": 120}
+
+A unit on permanent display (a school demo stand) sets "always": true. The
+firmware then keeps the file there itself: it creates it after a reboot or an
+rm and keeps its mtime fresh, so it never expires. The flower service needs
+nothing new: it sees the same file. Remove "always" (and restart) to stop.
 """
 
 import os
@@ -43,6 +48,7 @@ def load_config(settings: dict) -> dict:
         value = raw.get(key, default)
         if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
             cfg[key] = int(value)
+    cfg["always"] = raw.get("always") is True
     return cfg
 
 
@@ -51,9 +57,26 @@ class DemoSwitch:
     and printing one line on each change. Cheap: one stat() per call."""
 
     def __init__(self, config: dict | None = None, path: str = DEMO_FILE):
-        self.cfg = dict(DEFAULTS if config is None else config)
+        self.cfg = {"always": False, **(DEFAULTS if config is None else config)}
         self.path = path
         self._was_on = False
+
+    def _keep_on(self, now: float) -> None:
+        """"always": make sure the file is there and fresh (it never expires)."""
+        try:
+            age = now - os.stat(self.path).st_mtime
+        except OSError:
+            age = None
+        if age is not None and age < self.cfg["max_minutes"] * 30:
+            return
+        try:
+            with open(self.path, "a"):
+                pass
+            os.utime(self.path, (now, now))
+            if age is None:
+                print(f"[demo] always-on demo unit (settings.json demo.always): created {self.path}")
+        except OSError as e:
+            print(f"[demo] always-on demo unit but {self.path} could not be written: {e}")
 
     @property
     def sample_seconds(self) -> int:
@@ -61,6 +84,8 @@ class DemoSwitch:
 
     def active(self, now: float | None = None) -> bool:
         now = time.time() if now is None else now
+        if self.cfg["always"]:
+            self._keep_on(now)
         try:
             age = now - os.stat(self.path).st_mtime
             on = True

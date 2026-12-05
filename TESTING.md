@@ -4,8 +4,7 @@ Live testing on a Raspberry Pi with a **SEN63C** sensor.
 
 > **SEN63C note:** reports PM1, PM2.5, PM4, PM10, VOC index, NOx index,
 > temperature, humidity. **No CO2.** The `co2` field will be 0 or absent from
-> all readings. CO2 alert thresholds in `criteria.json` will never fire —
-> that is expected behaviour on this hardware.
+> all readings. That is expected behaviour on this hardware.
 
 ---
 
@@ -226,56 +225,10 @@ Log in to the SchoolAir dashboard and confirm readings are appearing for this de
 
 ---
 
-## Phase 6 — Alert Verification
+## Phase 6 — (removed)
 
-### 6.1  Check active thresholds
-
-```bash
-cat /home/admin/schoolair/config/criteria.json
-```
-
-- [ ] JSON loaded, shows thresholds for `pm25`, `temp`, etc.
-- [ ] `co2` threshold present but will never fire (SEN63C) — that's fine
-
-### 6.2  Trigger a test alert (VOC spike)
-
-The fastest way with a SEN63C is a brief VOC spike (hand sanitiser, marker, or just
-breathing directly onto the sensor for 20s). The verification routine needs to see
-the metric elevated at T+10s, T+30s, T+1m, T+2m to confirm.
-
-**Or: lower a threshold temporarily:**
-
-```bash
-# Example: lower pm25 threshold to just below current reading
-# Edit config/criteria.json, change "threshold" for pm25 to e.g. "1"
-nano /home/admin/schoolair/config/criteria.json
-sudo systemctl restart schoolair
-```
-
-Watch logs:
-
-```bash
-journalctl -u schoolair -f
-```
-
-Expected sequence after a breach:
-
-```
-[verify/pm25] stage 1: T+10s read = X.X µg/m³
-[verify/pm25] stage 1: T+30s read = X.X µg/m³  avg=X.X — near/above threshold
-[verify/pm25] stage 2: T+1m  read = X.X µg/m³
-[verify/pm25] stage 2: T+2m  read = X.X µg/m³  avg=X.X — persistent → POST alert
-```
-
-- [ ] Both stage logs appear
-- [ ] If persistent: `POST /aqc/v1/alert → 2xx` (or buffered if server unreachable)
-- [ ] After 1h cooldown, same metric can re-trigger
-
-**Restore thresholds** after testing:
-
-```bash
-sudo systemctl restart schoolair   # re-fetches criteria on next drain
-```
+The unit no longer raises alerts itself (2.3.38): the event manager decides
+them server side from the uploaded readings. Nothing to test on the unit.
 
 ---
 
@@ -386,7 +339,7 @@ schoolair --status
 # Force an immediate sensor read
 PID=$(systemctl show -p MainPID --value sen6x) && sudo kill -USR1 $PID
 
-# Restart just the telemetry service (e.g. after editing .env or criteria.json)
+# Restart just the telemetry service (e.g. after editing .env or settings.json)
 sudo systemctl restart schoolair
 
 # Check buffer / queue state (from Python)
@@ -395,6 +348,5 @@ import sys; sys.path.insert(0, '/home/admin/schoolair')
 from db import queue; import sqlite3
 con = sqlite3.connect('/home/admin/schoolair/queue.db')
 print('measurements pending:', con.execute('SELECT count(*) FROM measurements_queue WHERE status=\"pending\"').fetchone()[0])
-print('alerts pending:',       con.execute('SELECT count(*) FROM alerts_queue     WHERE status=\"pending\"').fetchone()[0])
 "
 ```

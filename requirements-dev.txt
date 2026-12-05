@@ -1,0 +1,8 @@
+# For running the tests on a laptop; not installed on units.
+-r requirements.txt
+iniconfig==2.3.0
+packaging==26.2
+pluggy==1.6.0
+Pygments==2.20.0
+pytest==9.0.3
+pytest-asyncio

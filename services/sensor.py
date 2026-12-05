@@ -13,7 +13,6 @@ driver per call and merges its output into the same nested-dict shape.
 import json
 import subprocess
 import os
-import urllib.request
 from pathlib import Path
 
 SCRIPT = os.getenv("MOCK_SENSOR_SCRIPT", "./read-sensor.sh")
@@ -26,7 +25,12 @@ _REINIT_BIN = (
     if "MOCK_SENSOR_SCRIPT" in os.environ
     else os.getenv("SENSOR_REINIT_BIN", "/home/admin/i2c/sen6x/sen6x_read")
 )
-_REINIT_AFTER = 5  # consecutive failures before attempting re-init
+# Re-init after 5 consecutive failures, then again after every 5 more for as
+# long as the reads keep failing. One attempt is not enough: if the sensor is
+# unplugged, the first re-init runs while it is still away and fails, and once
+# the Qwiic cable is back the sensor powers up idle (co2=32767) and needs
+# another start_continuous_measurement (bench .242, 2026-11-26).
+_REINIT_AFTER = 5
 
 _consecutive_failures = 0
 
@@ -223,7 +227,7 @@ def read_sensor() -> dict:
         error = RuntimeError("Sensor script timed out")
 
     _consecutive_failures += 1
-    if _consecutive_failures == _REINIT_AFTER and _REINIT_BIN:
+    if _consecutive_failures % _REINIT_AFTER == 0 and _REINIT_BIN:
         _try_reinit()
     raise error
 
@@ -231,9 +235,10 @@ def read_sensor() -> dict:
 # ── Auxiliary sensor registry ─────────────────────────────────────────────────
 
 _BASE_DIR  = Path(__file__).resolve().parent.parent   # ~/schoolair/
-_REPO_RAW  = "https://raw.githubusercontent.com/SchoolAir/schoolair-ex-RMIT-pi/main"
 
-# Closed list of sensors we have drivers for.
+# Closed list of sensors we have drivers for. The drivers ship with the
+# firmware (i2c/); nothing is downloaded at run time (until 2.3.38 a missing
+# driver was fetched from GitHub and run unchecked).
 # i2c_addrs: all possible addresses for this sensor model (DIP-switch variants).
 # The first address actually detected on the bus is used; it is passed to the
 # driver as --addr so the driver does not need to hardcode it.
@@ -242,19 +247,11 @@ SENSOR_REGISTRY: list[dict] = [
         "name":       "mgs_v2",
         "i2c_addrs":  [0x08],
         "driver":     "i2c/mgs_v2/read_mgs_v2.py",
-        "repo_files": [
-            "i2c/mgs_v2/read_mgs_v2.py",
-            "i2c/mgs_v2/multichannel_gas_gmxxx.py",
-        ],
     },
     {
         "name":       "o3",
         "i2c_addrs":  [0x70, 0x71, 0x72, 0x73],  # DIP-switch selectable
         "driver":     "i2c/o3/read_o3.py",
-        "repo_files": [
-            "i2c/o3/read_o3.py",
-            "i2c/o3/DFRobot_Ozone.py",
-        ],
     },
 ]
 
@@ -283,25 +280,6 @@ def _i2c_scan() -> set[int]:
         return set()
 
 
-def _fetch_driver(sensor: dict) -> bool:
-    """Fetch missing driver files from the GitHub repo. Returns True if all present after fetch."""
-    all_ok = True
-    for rel in sensor["repo_files"]:
-        dest = _BASE_DIR / rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        if dest.exists():
-            continue
-        url = f"{_REPO_RAW}/{rel}"
-        try:
-            urllib.request.urlretrieve(url, str(dest))
-            dest.chmod(0o755)
-            print(f"[sensors] fetched {rel}")
-        except Exception as e:
-            print(f"[sensors] could not fetch {rel}: {e}")
-            all_ok = False
-    return all_ok
-
-
 def probe_aux_sensors() -> list[dict]:
     """Scan I2C bus once and return active sensor configs.
 
@@ -322,12 +300,8 @@ def probe_aux_sensors() -> list[dict]:
             continue
         driver_path = _BASE_DIR / sensor["driver"]
         if not driver_path.exists():
-            print(
-                f"[sensors] {sensor['name']} at 0x{matched:02x} — driver missing, fetching…"
-            )
-            if not _fetch_driver(sensor):
-                print(f"[sensors] {sensor['name']} skipped (driver unavailable)")
-                continue
+            print(f"[sensors] {sensor['name']} at 0x{matched:02x} skipped: driver missing ({sensor['driver']})")
+            continue
         active.append({**sensor, "detected_addr": matched})
         print(f"[sensors] {sensor['name']} active (0x{matched:02x})")
 

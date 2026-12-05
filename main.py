@@ -1,7 +1,7 @@
 """main.py
 
 Entrypoint. Validates registration then starts:
-  - Ingest job (reads sensors, checks alerts & posts measurements)
+  - Ingest job (reads sensors & posts measurements)
   - Microdot   (local web server: real-time dashboard + WebSocket)
 
 Signal handling
@@ -16,7 +16,6 @@ import json
 import os
 import signal
 import socket
-from datetime import datetime, timezone
 from pathlib import Path
 
 import db.queue as queue
@@ -139,20 +138,12 @@ async def _graceful_shutdown():
     Does NOT cover SIGKILL or physical power loss.
     """
     queue.init()
-    ts = datetime.now(timezone.utc).isoformat()
 
     if _ingest._pending_live:
         item = _ingest._pending_live
         queue.enqueue(item["data"], item["recorded_at"])
         _ingest._pending_live = None
         print("[shutdown] Flushed 1 unsent live reading to SQLite before exit")
-
-    if _ingest._alert_buffer:
-        n = len(_ingest._alert_buffer)
-        for a in _ingest._alert_buffer:
-            queue.enqueue_alert(a, a.get("recorded_at", ts))
-        _ingest._alert_buffer.clear()
-        print(f"[shutdown] Flushed {n} alert(s) to SQLite before exit")
 
     current = asyncio.current_task()
     for t in asyncio.all_tasks():

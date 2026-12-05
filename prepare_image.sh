@@ -22,9 +22,26 @@ ok()   { echo -e "  ${GREEN}✓${NC}  $*"; }
 echo -e "${BOLD}━━━ SchoolAir Golden Image Preparation ━━━${NC}"
 echo    "    User: ${ADMIN_USER}  |  Home: ${ADMIN_HOME}"
 
+# ── 0. The motor driver must be on the image ──────────────────────────────────
+# A shipped flower has no Wi-Fi until the school sets it up, and pigpio is
+# otherwise installed from the internet at first boot
+# (schoolair-pigpio-setup.service): without it on the image, a new flower
+# does not move until it is online. Checked before anything is wiped.
+# ALLOW_NO_PIGPIO=1 makes an image for units without a flower on purpose.
+if [ "${ALLOW_NO_PIGPIO:-0}" != 1 ]; then
+    if ! command -v pigpiod > /dev/null || [ ! -e /var/lib/schoolair-pigpio-installed ]; then
+        echo "pigpio is not installed on this unit: a flower made from this image would not move until it is online." >&2
+        echo "Install it (sudo systemctl start schoolair-pigpio-setup.service, with internet), or run with ALLOW_NO_PIGPIO=1." >&2
+        exit 1
+    fi
+fi
+
 # ── 1. Stop services ──────────────────────────────────────────────────────────
 step "Stopping services"
-for svc in schoolair-wizard schoolair-launcher schoolair schoolair-netwatch nodered sen6x nginx; do
+# The flower rewrites its calibration on every move, and the dev updater could
+# install over the files being cleaned: stop them too.
+for svc in schoolair-wizard schoolair-launcher schoolair schoolair-netwatch nodered sen6x nginx \
+           schoolair-flower schoolair-mqtt schoolair-ble schoolair-dev-update.timer schoolair-dev-update; do
     sudo systemctl stop "$svc" 2>/dev/null && ok "Stopped $svc" || true
 done
 
@@ -65,12 +82,64 @@ ok "SQLite queue cleared"
 # must be unique per clone. Delete it so each clone generates its own.
 rm -f "${SCHOOLAIR_DIR}/config/settings.json"
 ok "config/settings.json removed (clone will generate unique drain jitter)"
-# criteria.json is pushed by the server on first ingest; don't bake in stale thresholds.
+# criteria.json held alert thresholds from the old server; units no longer use
+# it (2.3.38). Removed so an image made from an older unit doesn't carry it.
 rm -f "${SCHOOLAIR_DIR}/config/criteria.json"
-ok "config/criteria.json removed (will be fetched from server after registration)"
+ok "config/criteria.json removed (no longer used)"
 # wifi_state.json tracks WiFi push credential_ids and pending acks.
 rm -f "${SCHOOLAIR_DIR}/config/wifi_state.json"
 ok "config/wifi_state.json removed (WiFi push state cleared)"
+# mqtt-server.json holds the broker login the server gave THIS unit (a
+# password): it must never ship inside an image. Each clone hears its own.
+rm -f "${SCHOOLAIR_DIR}/config/mqtt-server.json" "${SCHOOLAIR_DIR}/config/mqtt-server.json.tmp"
+ok "config/mqtt-server.json removed (broker login)"
+# The update channel: a test unit says "dev". No file = stable, which is what
+# every new card must start on.
+sudo rm -f /etc/schoolair-channel
+ok "/etc/schoolair-channel removed (clones start on stable)"
+# The update history and time zone are this unit's, not a clone's.
+sudo rm -f /var/lib/schoolair/update-due.json /var/lib/schoolair/update-pending.json \
+    /var/lib/schoolair/dev-update-rolled-back /etc/schoolair-timezone
+ok "update history and time zone removed (clones start on Europe/Madrid)"
+# Indoor or outdoor: each clone checks its own sensor at first boot
+# (first_boot.sh → detect_unit_type.sh).
+sudo rm -f /etc/schoolair-unit-type
+ok "/etc/schoolair-unit-type removed (each clone checks its own sensor)"
+# The flower's calibration holds this unit's stops and last position. Back to
+# the standard build, position unknown, so each new flower homes first.
+FLOWER_DIR="${ADMIN_HOME}/flower"
+if [ -f "${FLOWER_DIR}/calibration.json" ]; then
+    if [ -f "${SCHOOLAIR_DIR}/flower/calibration.example.json" ]; then
+        cp "${SCHOOLAIR_DIR}/flower/calibration.example.json" "${FLOWER_DIR}/calibration.json"
+        ok "flower calibration reset to the standard build (position unknown)"
+    else
+        rm -f "${FLOWER_DIR}/calibration.json"
+        ok "flower calibration removed (setup installs the standard one)"
+    fi
+fi
+# Kept on purpose: pigpio and /var/lib/schoolair-pigpio-installed (step 0).
+# The microphone experiment (bench units only) is not part of the release or
+# the image (Martin 2026-12-03: a separate extension later).
+if [ -e /etc/systemd/system/schoolair-sound.service ] || [ -d "${ADMIN_HOME}/sound" ]; then
+    sudo systemctl disable --now schoolair-sound.service 2>/dev/null || true
+    sudo rm -rf /etc/systemd/system/schoolair-sound.service /etc/systemd/system/schoolair-sound.service.d
+    rm -rf "${ADMIN_HOME}/sound"
+    sudo systemctl daemon-reload
+    ok "microphone experiment removed (schoolair-sound)"
+fi
+# The smart LED is an extension too (Martin 2026-12-05): its files, service
+# and the config.txt lines its install.sh adds, plus the extensions folder.
+if [ -e /etc/systemd/system/schoolair-smart-led.service ] || [ -d "${ADMIN_HOME}/smart-led" ]; then
+    sudo systemctl disable --now schoolair-smart-led.service 2>/dev/null || true
+    sudo rm -f /etc/systemd/system/schoolair-smart-led.service /etc/schoolair-smart-led
+    rm -rf "${ADMIN_HOME}/smart-led"
+    sudo systemctl daemon-reload
+    ok "smart LED extension removed"
+fi
+for f in /boot/firmware/config.txt /boot/config.txt; do
+    [ -f "$f" ] && sudo sed -i -e '/^# SchoolAir smart LED: SPI on GPIO10$/,+1d' -e '/^# SchoolAir smart LED: steady SPI clock$/,+1d' "$f"
+done
+rm -rf "${SCHOOLAIR_DIR}/extensions"
 
 # ── 4. nginx: ensure disabled so wizard owns port 80 on first boot ────────────
 step "Resetting nginx to disabled"
@@ -147,6 +216,29 @@ sudo rm -f /etc/ssh/ssh_host_*
 # Re-enable it so the next boot (of a clone) regenerates fresh keys.
 sudo systemctl enable regenerate_ssh_host_keys.service 2>/dev/null || true
 ok "Keys removed — regenerate_ssh_host_keys.service re-enabled for next boot"
+
+# ── 9a. No way in over SSH on a public image (Martin 2026-12-03, option b) ────
+# The image is published: no key may let anyone in, no password hash may be
+# cracked offline, and sshd must not ask for passwords if it is ever turned on.
+# Staff who need SSH on a unit enable it with their own key (Installer, team mode).
+step "Closing SSH on the image"
+: > "${ADMIN_HOME}/.ssh/authorized_keys" 2>/dev/null || true
+sudo find /root/.ssh -name authorized_keys -exec sh -c ': > "$1"' _ {} \; 2>/dev/null || true
+ok "authorized_keys emptied (admin, root)"
+sudo passwd -l "${ADMIN_USER}" > /dev/null
+sudo passwd -l root > /dev/null 2>&1 || true
+ok "admin and root passwords locked (no hash to crack in /etc/shadow)"
+sudo mkdir -p /etc/ssh/sshd_config.d
+# 00-: sshd keeps the FIRST value it reads, and Imager/cloud-init files are 50-.
+printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin no\n' \
+    | sudo tee /etc/ssh/sshd_config.d/00-schoolair.conf > /dev/null
+ok "sshd: password logins off (/etc/ssh/sshd_config.d/00-schoolair.conf)"
+# Raspberry Pi OS turns ssh on at boot when /boot/firmware/ssh(.txt) exists.
+sudo rm -f /boot/firmware/ssh /boot/firmware/ssh.txt
+sudo systemctl disable ssh.service ssh.socket 2>/dev/null || true
+ok "ssh disabled from the next boot (this session stays open until shutdown)"
+# Bench helpers' leftovers (registration-agent's one-shot set-up log).
+sudo rm -f /var/log/schoolair-bench.log
 
 # ── 9b. Machine ID + filesystem-grow first-boot unit ───────────────────────────
 # systemd's ConditionFirstBoot= (used by regenerate_ssh_host_keys.service above,

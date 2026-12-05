@@ -2,8 +2,15 @@
 # SchoolAir Hostname Utility
 #
 # Usage:
-#   sudo bash set_hostname.sh               # generate schoolair-YYMDD-XXXX and apply
+#   sudo bash set_hostname.sh               # schoolair-<sticker ID>, e.g. schoolair-6hccr, and apply
 #   sudo bash set_hostname.sh <hostname>    # apply an exact hostname (e.g. schoolair-template)
+#   bash set_hostname.sh --id <cpu serial>  # print the sticker ID only (tests)
+#
+# The sticker ID is device_identity.short_id(): 5 Crockford base32 characters
+# from SHA-256 of the CPU serial, the same as the sticker and the Bluetooth
+# name (SchoolAir-6HCCR), lowercase here. Pure bash: during a conversion this
+# file is fetched on its own, before the rest of the firmware exists.
+# Units named before 2.3.41 keep their schoolair-YYMDD-XXXX names.
 #
 # Prints the resulting hostname to stdout.
 # Updates all four locations that cloud-init / systemd-hostnamed read.
@@ -34,17 +41,38 @@ _apply_hostname() {
     echo "$hn"
 }
 
-if [ -n "${1:-}" ]; then
+_short_id() {
+    # $1 = CPU serial. Prints the 5-character ID in lowercase, or nothing.
+    local serial hex value i out="" alphabet="0123456789abcdefghjkmnpqrstvwxyz"
+    serial="$(printf '%s' "$1" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+    [ -n "$serial" ] && [ "$serial" != "unknown" ] || return 0
+    hex="$(printf '%s' "$serial" | sha256sum | cut -c1-8)"
+    value=$(( 16#$hex >> 7 ))
+    for i in 4 3 2 1 0; do
+        out="${out}${alphabet:$(( (value >> (5 * i)) & 31 )):1}"
+    done
+    printf '%s' "$out"
+}
+
+_cpu_serial() {
+    awk -F': *' '/^Serial/ {print $2; exit}' /proc/cpuinfo 2>/dev/null || true
+}
+
+if [ "${1:-}" = "--id" ]; then
+    _short_id "${2:-}"; echo
+elif [ -n "${1:-}" ]; then
     _apply_hostname "$1"
 else
-    # Generate schoolair-YYMDD-XXXX:
-    #   YY   = 2-digit year
-    #   M    = hex month: 1-9 for Jan–Sep, A-C for Oct–Dec
-    #   DD   = 2-digit day
-    #   XXXX = lower 16 bits of seconds-since-midnight (time-of-day uniquifier)
-    _month_hex=$(printf '%X' "$(date +%-m)")
-    _midnight=$(date -d "$(date +%Y-%m-%d) 00:00:00" +%s)
-    _secs=$(( $(date +%s) - _midnight ))
-    _hn="schoolair-$(date +%y)${_month_hex}$(date +%d)-$(printf '%04x' $(( _secs % 65536 )))"
-    _apply_hostname "$_hn"
+    _id="$(_short_id "$(_cpu_serial)")"
+    if [ -n "$_id" ]; then
+        _apply_hostname "schoolair-${_id}"
+    else
+        # No CPU serial (not a Pi?): the old date-based name, schoolair-YYMDD-XXXX
+        #   M = hex month (1-9, A-C), XXXX = seconds since midnight, low 16 bits
+        _month_hex=$(printf '%X' "$(date +%-m)")
+        _midnight=$(date -d "$(date +%Y-%m-%d) 00:00:00" +%s)
+        _secs=$(( $(date +%s) - _midnight ))
+        _hn="schoolair-$(date +%y)${_month_hex}$(date +%d)-$(printf '%04x' $(( _secs % 65536 )))"
+        _apply_hostname "$_hn"
+    fi
 fi

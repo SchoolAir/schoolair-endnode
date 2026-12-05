@@ -43,7 +43,6 @@ from config import (
     HEARTBEAT_TIMEOUT,
     HEARTBEAT_URL,
     NEW_SERVER_BASE_URL,
-    NODE_RED_TOKEN_FILE,
     PI_MAIN_ENV_PATH,
     SERVER_PORT,
     STAGING_FILE,
@@ -57,7 +56,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import device_identity  # noqa: E402
 from atomic_file import write_atomic  # noqa: E402
 
-LEGACY_URL   = "https://data.schoolair.org/node/aqc/register"
 TEMP_PROFILE = "school-air-temp"
 # Held (as a plain marker file, tmpfs so it can never survive a reboot stale)
 # for the duration of run_registration()'s connect→register attempt, so
@@ -1150,17 +1148,6 @@ def read_wizard_registration() -> dict:
     return {}
 
 
-def read_node_red_registration() -> dict:
-    try:
-        with open(NODE_RED_TOKEN_FILE) as f:
-            data = json.load(f)
-        if isinstance(data, dict) and data.get("token"):
-            return data
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
-        pass
-    return {}
-
-
 # ── Network helpers ───────────────────────────────────────────────────────────
 
 def _profile_name(ssid: str) -> str:
@@ -1388,7 +1375,11 @@ def _get_mac_address() -> str:
             return pathlib.Path(f"/sys/class/net/{iface}/address").read_text().strip()
         except OSError:
             pass
-    for p in pathlib.Path("/sys/class/net").iterdir():
+    try:
+        ifaces = list(pathlib.Path("/sys/class/net").iterdir())
+    except OSError:
+        ifaces = []                      # no /sys (tests on a laptop)
+    for p in ifaces:
         if p.name == "lo":
             continue
         try:
@@ -1435,39 +1426,6 @@ async def _validate_token(token: str) -> tuple[bool, str]:
         return False, f"Could not reach SchoolAir Cloud: {exc.reason}"
     except Exception as exc:
         return False, f"Token validation failed: {exc}"
-
-
-async def _post_legacy_registration(org_token: str, nickname: str) -> tuple:
-    body = json.dumps({"cpu_serial": _get_cpu_serial(), "nickname": nickname}).encode()
-
-    def _do():
-        req = urllib.request.Request(
-            LEGACY_URL, data=body,
-            headers={"Authorization": f"Bearer {org_token}",
-                     "Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=HEARTBEAT_TIMEOUT) as r:
-            return r.status, r.read().decode()
-
-    loop = asyncio.get_running_loop()
-    try:
-        code, body_str = await loop.run_in_executor(None, _do)
-        if code == 200:
-            try:
-                resp = json.loads(body_str)
-            except (json.JSONDecodeError, ValueError):
-                resp = {}
-            return True, "Registered successfully", resp
-        return False, f"Server returned HTTP {code}", {}
-    except urllib.error.HTTPError as exc:
-        if exc.code in (401, 403):
-            return False, "Token rejected by SchoolAir Cloud", {}
-        return False, f"Server error HTTP {exc.code}", {}
-    except urllib.error.URLError as exc:
-        return False, f"Could not reach SchoolAir Cloud: {exc.reason}", {}
-    except Exception as exc:
-        return False, f"Legacy registration failed: {exc}", {}
 
 
 _SECRET_FIELD_RE = re.compile(r'("(?:auth_token|device_token|token|password)"\s*:\s*")[^"]*(")')
@@ -1535,12 +1493,13 @@ async def register_and_save(reg: dict, ssid: "str | None", current_wifi: "str | 
     """Register with the server and save the result as run_registration() does.
     The Bluetooth flow and ssh_register.py (registration over SSH) both use it.
 
-    reg: token, nickname, site, environment, migrate (optional).
+    reg: token, nickname, site, environment, migrate (optional), mqtt_public
+    (optional: the school's real-time data choice from the card).
     ssid: the network joined for this registration (its profile is committed),
     or None when registering over the network the device is already on
     (current_wifi, recorded as the SSID). Returns (ok, friendly error message).
     """
-    success, hb_msg, device_auth_token = await _post_heartbeat({
+    body = {
         "token":       reg["token"],
         "mac_address": _get_mac_address(),
         "cpu_serial":  _get_cpu_serial(),
@@ -1548,7 +1507,10 @@ async def register_and_save(reg: dict, ssid: "str | None", current_wifi: "str | 
         "migrate":     reg.get("migrate", False),
         "new_asset":   {"nickname": reg["nickname"], "type": reg["environment"],
                         "site_name": reg.get("site") or None},
-    })
+    }
+    if isinstance(reg.get("mqtt_public"), bool):
+        body["mqtt_public"] = reg["mqtt_public"]   # the school's real-time data choice
+    success, hb_msg, device_auth_token = await _post_heartbeat(body)
     if not success:
         return False, _friendly_error(hb_msg)
 
@@ -1748,26 +1710,17 @@ async def run_registration(sess_tok: str) -> None:
             await _revert_to_ap()
             return
 
-        success = True
-        hb_msg  = ""
-        device_auth_token = ""
-        legacy_resp: dict = {}
-
-        if site == "LEGACY":
-            _set("heartbeat", "Registering with legacy server…")
-            success, hb_msg, legacy_resp = await _post_legacy_registration(token, asset)
-        else:
-            _set("heartbeat", "Completing registration with SchoolAir Cloud…")
-            payload = {
-                "token":       token,
-                "mac_address": _get_mac_address(),
-                "cpu_serial":  _get_cpu_serial(),
-                "nickname":    asset,
-                "migrate":     migrate,
-                "new_asset":   {"nickname": asset, "type": environment,
-                                "site_name": site or None},
-            }
-            success, hb_msg, device_auth_token = await _post_heartbeat(payload)
+        _set("heartbeat", "Completing registration with SchoolAir Cloud…")
+        payload = {
+            "token":       token,
+            "mac_address": _get_mac_address(),
+            "cpu_serial":  _get_cpu_serial(),
+            "nickname":    asset,
+            "migrate":     migrate,
+            "new_asset":   {"nickname": asset, "type": environment,
+                            "site_name": site or None},
+        }
+        success, hb_msg, device_auth_token = await _post_heartbeat(payload)
 
         if not success:
             # Wi-Fi and the token were both good — this is not a credentials
@@ -1791,37 +1744,23 @@ async def run_registration(sess_tok: str) -> None:
         committed = retry_profile or await _commit_wifi_profile(ssid)
         _last_good_wifi.clear()
 
-        if site != "LEGACY":
-            write_status({
-                "token":         token,
-                "site":          site,
-                "asset_name":    asset,
-                "environment":   environment,
-                "ssid":          ssid,
-                "registered_at": datetime.now(timezone.utc).isoformat(),
-            })
+        write_status({
+            "token":         token,
+            "site":          site,
+            "asset_name":    asset,
+            "environment":   environment,
+            "ssid":          ssid,
+            "registered_at": datetime.now(timezone.utc).isoformat(),
+        })
+        try:
+            _write_auth_token(token)
+        except Exception as e:
+            print(f"[wizard] Warning: could not write AUTH_TOKEN: {e}")
+        if device_auth_token:
             try:
-                _write_auth_token(token)
+                _write_new_auth_token(device_auth_token)
             except Exception as e:
-                print(f"[wizard] Warning: could not write AUTH_TOKEN: {e}")
-            if device_auth_token:
-                try:
-                    _write_new_auth_token(device_auth_token)
-                except Exception as e:
-                    print(f"[wizard] Warning: could not write NEW_AUTH_TOKEN: {e}")
-        else:
-            device_token_value = legacy_resp.get("token", token)
-            device_token = {
-                "token":     device_token_value,
-                "device_id": legacy_resp.get("device_id", ""),
-                "nickname":  asset,
-            }
-            write_atomic(NODE_RED_TOKEN_FILE, json.dumps(device_token))
-            _fix_owner(NODE_RED_TOKEN_FILE)
-            try:
-                _write_auth_token(device_token_value)
-            except Exception as e:
-                print(f"[wizard] Warning: could not write AUTH_TOKEN: {e}")
+                print(f"[wizard] Warning: could not write NEW_AUTH_TOKEN: {e}")
 
         _bind_identity()
 

@@ -38,11 +38,12 @@ from datetime import datetime, timezone, timedelta, time
 from pathlib import Path
 import httpx
 from dotenv import load_dotenv
-from services.sensor import (read_sensor, extract_metric, average_readings, probe_aux_sensors,
+from services.sensor import (read_sensor, average_readings, probe_aux_sensors,
                              read_aux_sensor, set_temperature_offset, SENSOR_REGISTRY)
 import db.queue as queue
 import device_identity
 import hardware_record
+import mqtt_server_config
 from atomic_file import write_atomic
 import jobs.aggregate as aggregate
 from jobs.incident import IncidentDetector, load_config as load_incident_config
@@ -114,7 +115,7 @@ def _confirm_update_if_pending() -> None:
     except OSError as e:
         print(f"[OTA] Warning: could not clear pending-update marker: {e}")
 
-VERSION = "2.3.27"
+VERSION = "2.3.44"
 
 
 def _version_tuple(v: str) -> tuple[int, ...]:
@@ -129,12 +130,6 @@ def _version_is_older_than(min_version: str) -> bool:
 
 _PRIMARY_SERVER_URL   = os.getenv("NEW_SERVER_URL", "").rstrip("/")
 _PRIMARY_INGEST_URL   = os.getenv("NEW_INGEST_URL", f"{_PRIMARY_SERVER_URL}/aqc/v1/ingest") if _PRIMARY_SERVER_URL else ""
-_SECONDARY_SERVER_URL = os.getenv("SERVER_URL", "").rstrip("/")
-_SECONDARY_INGEST_URL = os.getenv("INGEST_URL", f"{_SECONDARY_SERVER_URL}/aqc/v1/ingest")
-_SECONDARY_AUTH_TOKEN = os.getenv("AUTH_TOKEN", "").strip()
-
-ALERT_NEAR_PCT        = float(os.getenv("ALERT_NEAR_PCT", 10))
-ALERT_COOLDOWN_HRS    = float(os.getenv("ALERT_COOLDOWN_HOURS", 1))
 
 # Upload intervals: one reading goes to the server per interval (not
 # user-configurable; env vars for testing only). The names predate sampling,
@@ -147,12 +142,9 @@ READ_IDLE_SECONDS     = int(os.getenv("READ_INTERVAL_IDLE",    900))   # 15 min
 # upload interval, every sample is an upload again (the original behaviour).
 SAMPLE_SECONDS        = int(os.getenv("SAMPLE_INTERVAL",        15))   # 15 s (was 60 until 2.3.20; Martin, 2026-10-02)
 
-# Drain interval constants kept as reference (no longer drive a timer)
-DRAIN_ACTIVE_SECONDS  = int(os.getenv("DRAIN_INTERVAL_ACTIVE", 1800))
-DRAIN_IDLE_SECONDS    = int(os.getenv("DRAIN_INTERVAL_IDLE",   7200))
+# Upload stagger: a random offset per unit, so units don't all upload at once
 DRAIN_JITTER_MAX      = int(os.getenv("DRAIN_JITTER_MAX",       120))  # fallback jitter cap
 
-CRITERIA_PATH = Path("config/criteria.json")
 SETTINGS_PATH = Path("config/settings.json")
 
 DEFAULT_SETTINGS = {"active_window": {"start": "07:00", "end": "16:00"}}
@@ -165,6 +157,7 @@ NTP_STEP_THRESHOLD_S = 30  # divergence above this (seconds) indicates an NTP st
 # ── Upload state ──────────────────────────────────────────────────────────────
 
 _samples:           list[dict]    = []     # this upload interval's samples, oldest first
+_demo_in_window:    bool          = False  # demo mode was on at a sample this interval: the upload says data.mode = "demo"
 _last_kept_mono:    float | None  = None   # when the last sample went into _samples (monotonic)
 _incident:          IncidentDetector = IncidentDetector()   # reconfigured from settings.json in ingest_loop()
 _demo:              DemoSwitch = DemoSwitch()                 # /run/schoolair/demo; see jobs/demo.py
@@ -177,13 +170,6 @@ _recommended_delay: float = 0.0            # seconds to wait between drain batch
 
 _settings:        dict             = {}    # live settings; updated by server schedule pushes
 _settings_event:  asyncio.Event | None = None  # fired when active_window changes mid-sleep
-
-# ── Alert state ───────────────────────────────────────────────────────────────
-
-_alert_buffer:        list[dict]         = []
-ALERT_BUFFER_CAPACITY = int(os.getenv("ALERT_BUFFER_CAPACITY", 50))
-alert_cooldown:       dict[str, datetime] = {}
-_verifying:           set[str]           = set()
 
 # ── Identity lockout ──────────────────────────────────────────────────────────
 
@@ -307,10 +293,6 @@ def current_read_interval(settings: dict, now: time | None = None) -> int:
     return READ_ACTIVE_SECONDS if _in_active_window(settings, now) else READ_IDLE_SECONDS
 
 
-def current_drain_interval(settings: dict, now: time | None = None) -> int:
-    return DRAIN_ACTIVE_SECONDS if _in_active_window(settings, now) else DRAIN_IDLE_SECONDS
-
-
 def _seconds_to_next_boundary(interval: int, offset: int = 0, now: datetime | None = None) -> float:
     """Seconds until the next upload boundary for this device.
 
@@ -321,303 +303,6 @@ def _seconds_to_next_boundary(interval: int, offset: int = 0, now: datetime | No
         now = datetime.now(timezone.utc)
     past = (now.timestamp() - offset) % interval
     return float(interval - past)
-
-
-# ── Criteria ──────────────────────────────────────────────────────────────────
-
-
-def save_criteria(criteria: list[dict]):
-    CRITERIA_PATH.parent.mkdir(parents=True, exist_ok=True)
-    write_atomic(CRITERIA_PATH, json.dumps(criteria, indent=4))
-
-
-def load_criteria() -> list[dict]:
-    if not CRITERIA_PATH.exists():
-        return []
-    try:
-        return json.loads(CRITERIA_PATH.read_text())
-    except json.JSONDecodeError:
-        return []
-
-
-# ── Alert verification ────────────────────────────────────────────────────────
-
-
-def _breached(value: float, threshold: float, condition: str) -> bool:
-    if condition == "above":
-        return value > threshold
-    return value < threshold
-
-
-def _near_or_breached(value: float, threshold: float, condition: str) -> bool:
-    margin = threshold * ALERT_NEAR_PCT / 100
-    if condition == "above":
-        return value >= threshold - margin
-    return value <= threshold + margin
-
-
-def _set_cooldown(breaching: list[tuple[str, dict]], now_dt: datetime | None = None) -> None:
-    if now_dt is None:
-        now_dt = datetime.now(timezone.utc)
-    for metric, _ in breaching:
-        alert_cooldown[metric] = now_dt
-
-
-def _buffer_alert(alert: dict):
-    _alert_buffer.append(alert)
-    if len(_alert_buffer) >= ALERT_BUFFER_CAPACITY:
-        for a in _alert_buffer:
-            queue.enqueue_alert(a, a.get("recorded_at", datetime.now(timezone.utc).isoformat()))
-        _alert_buffer.clear()
-        print(f"Alert buffer at capacity ({ALERT_BUFFER_CAPACITY}) — flushed to SQLite")
-
-
-def _log_queued_alert(alert: dict):
-    delta       = alert.get("delta_seconds")
-    delta_str   = f"{delta}s ago" if delta is not None else "unknown delay"
-    persistence = "persistent" if alert.get("persistent") else "fleeting"
-    stage_info  = ""
-    if "stage2_avg" in alert:
-        stage_info = f" | s1={alert['stage1_avg']} s2={alert['stage2_avg']}"
-    elif "stage1_avg" in alert:
-        stage_info = f" | s1={alert['stage1_avg']}"
-    print(
-        f"[ALERT] {alert['severity'].upper()} — "
-        f"{alert['metric']} = {alert['value']} "
-        f"({alert['condition']} {alert['threshold']}) "
-        f"triggered {delta_str} | {persistence}{stage_info}"
-    )
-
-
-async def _send_or_queue_alert(
-    metric: str,
-    criterion: dict,
-    entry: dict,
-    now_dt: datetime,
-    r1: dict,
-    r2: dict,
-    r3: dict,
-    r4: dict | None,
-) -> None:
-    threshold = float(criterion["threshold"])
-    condition = criterion["condition"]
-
-    mv1 = extract_metric(r1, metric)
-    mv2 = extract_metric(r2, metric)
-    mv3 = extract_metric(r3, metric)
-    mv4 = extract_metric(r4, metric) if r4 is not None else None
-
-    avg1 = round((mv1 + mv2) / 2, 2) if (mv1 is not None and mv2 is not None) else None
-    avg2 = round((mv3 + mv4) / 2, 2) if (mv3 is not None and mv4 is not None) else None
-
-    try:
-        t = datetime.fromisoformat(entry["recorded_at"])
-        if t.tzinfo is None:
-            t = t.replace(tzinfo=timezone.utc)
-        delta = int((now_dt - t).total_seconds())
-    except ValueError:
-        delta = None
-
-    alert = {
-        "metric":        metric,
-        "value":         extract_metric(entry["data"], metric),
-        "threshold":     threshold,
-        "condition":     condition,
-        "severity":      criterion["severity"],
-        "recorded_at":   entry["recorded_at"],
-        "delta_seconds": delta,
-        "stage1_avg":    avg1,
-        "stage2_avg":    avg2,
-        "persistent":    True,
-        "verified":      r4 is not None,
-    }
-
-    token = os.getenv("NEW_AUTH_TOKEN", "").strip()
-    if _identity_locked:
-        print(f"[verify/{metric}] identity lockout — queuing alert")
-    elif token:
-        try:
-            async with httpx.AsyncClient(timeout=10) as client:
-                await client.post(
-                    f"{_PRIMARY_SERVER_URL}/aqc/v1/alert",
-                    headers=_auth_headers(),
-                    json=alert,
-                )
-            print(f"[verify/{metric}] alert sent")
-            return
-        except (httpx.ConnectError, httpx.HTTPStatusError) as e:
-            print(f"[verify/{metric}] alert send failed: {e} — queuing")
-    else:
-        print(f"[verify/{metric}] no token — queuing alert")
-
-    _buffer_alert(alert)
-
-
-async def _verify_all(breaching: list[tuple[str, dict]], entry: dict) -> None:
-    """Two-stage verification for all metrics that breached at T."""
-    metrics_str = ", ".join(m for m, _ in breaching)
-
-    def any_high(data: dict) -> bool:
-        return any(
-            (v := extract_metric(data, m)) is not None
-            and _near_or_breached(v, float(c["threshold"]), c["condition"])
-            for m, c in breaching
-        )
-
-    sev = 1
-    r3: dict | None = None
-    r3_at: str = ""
-
-    try:
-        await asyncio.sleep(10)
-        r1_at = datetime.now(timezone.utc).isoformat()
-        try:
-            r1 = await _read_off_loop(read_sensor)
-        except RuntimeError as e:
-            print(f"[verify/{metrics_str}] T+10s read failed: {e} — aborting")
-            entry["severity"] = sev
-            return
-        state.set(r1, r1_at)
-        if any_high(r1):
-            sev += 1
-
-        await asyncio.sleep(20)
-        r2_at = datetime.now(timezone.utc).isoformat()
-        try:
-            r2 = await _read_off_loop(read_sensor)
-        except RuntimeError as e:
-            print(f"[verify/{metrics_str}] T+30s read failed: {e} — aborting")
-            entry["severity"] = sev
-            return
-        state.set(r2, r2_at)
-        if any_high(r2):
-            sev += 1
-
-        if sev == 1:
-            entry["severity"] = sev
-            print(f"[verify/{metrics_str}] stage 1: both reads low — fluke (severity=1)")
-            return
-
-        print(
-            f"[verify/{metrics_str}] stage 1: {sev - 1} high read(s) "
-            f"— advancing to stage 2 (severity so far={sev})"
-        )
-
-        await asyncio.sleep(30)
-        r3_at = datetime.now(timezone.utc).isoformat()
-        try:
-            r3 = await _read_off_loop(read_sensor)
-        except RuntimeError as e:
-            print(f"[verify/{metrics_str}] T+1m read failed: {e} — inconclusive")
-            entry["severity"] = sev
-            _set_cooldown(breaching)
-            return
-        state.set(r3, r3_at)
-        if any_high(r3):
-            sev += 2
-
-        await asyncio.sleep(60)
-        r4_at = datetime.now(timezone.utc).isoformat()
-        r4: dict | None = None
-        try:
-            r4 = await _read_off_loop(read_sensor)
-        except RuntimeError as e:
-            print(f"[verify/{metrics_str}] T+2m read failed: {e} — partial stage 2")
-        if r4 is not None:
-            state.set(r4, r4_at)
-            if any_high(r4):
-                sev += 2
-
-        entry["severity"] = sev
-        now_dt = datetime.now(timezone.utc)
-        _set_cooldown(breaching, now_dt)
-
-        if sev >= 4:
-            print(f"[verify/{metrics_str}] stage 2: persistent breach (severity={sev})")
-            for metric, criterion in breaching:
-                await _send_or_queue_alert(metric, criterion, entry, now_dt, r1, r2, r3, r4)
-        else:
-            print(
-                f"[verify/{metrics_str}] stage 2: both reads low "
-                f"— momentary event (severity={sev})"
-            )
-            # r3 (T+1m) stored in SQLite; drained on next successful live POST
-            queue.enqueue(r3, r3_at)
-
-    finally:
-        for metric, _ in breaching:
-            _verifying.discard(metric)
-
-
-# ── Alert drain ───────────────────────────────────────────────────────────────
-
-
-async def _drain_alerts():
-    """Flush the in-memory alert buffer (and any SQLite overflow) to the server."""
-    if _alert_buffer:
-        sent = 0
-        try:
-            async with httpx.AsyncClient(timeout=10) as client:
-                for alert in list(_alert_buffer):
-                    _log_queued_alert(alert)
-                    try:
-                        await client.post(
-                            f"{_PRIMARY_SERVER_URL}/aqc/v1/alert",
-                            headers=_auth_headers(),
-                            json=alert,
-                        )
-                    except httpx.HTTPStatusError as e:
-                        print(f"  Alert rejected ({e.response.status_code}) — will not retry")
-                    sent += 1
-            _alert_buffer.clear()
-            if sent:
-                print(f"  Sent {sent} buffered alert(s)")
-        except httpx.ConnectError:
-            unsent = _alert_buffer[sent:]
-            _alert_buffer.clear()
-            _alert_buffer.extend(unsent)
-            if sent:
-                print(f"  Sent {sent} alert(s) before connection dropped")
-            if len(_alert_buffer) >= ALERT_BUFFER_CAPACITY:
-                for a in _alert_buffer:
-                    queue.enqueue_alert(a, a.get("recorded_at", datetime.now(timezone.utc).isoformat()))
-                _alert_buffer.clear()
-                print(f"  Alert buffer full — flushed to SQLite")
-            return
-
-    sqlite_rows = queue.get_pending_alerts()
-    if not sqlite_rows:
-        return
-
-    all_ids  = [r["id"] for r in sqlite_rows]
-    sent_ids = []
-    queue.set_alert_status_many(all_ids, "sending")
-
-    async with httpx.AsyncClient(timeout=10) as client:
-        for row in sqlite_rows:
-            alert = json.loads(row["data"])
-            _log_queued_alert(alert)
-            try:
-                await client.post(
-                    f"{_PRIMARY_SERVER_URL}/aqc/v1/alert",
-                    headers=_auth_headers(),
-                    json=alert,
-                )
-                sent_ids.append(row["id"])
-            except httpx.ConnectError:
-                print(f"  Lost connection — {len(sqlite_rows) - len(sent_ids)} SQLite alert(s) held")
-                break
-            except httpx.HTTPStatusError as e:
-                print(f"  Alert rejected ({e.response.status_code}) — will not retry")
-                sent_ids.append(row["id"])
-
-    if sent_ids:
-        queue.remove_alerts(sent_ids)
-        print(f"  Drained {len(sent_ids)} SQLite alert(s)")
-
-    unsent = [i for i in all_ids if i not in set(sent_ids)]
-    if unsent:
-        queue.set_alert_status_many(unsent, "pending")
 
 
 # ── HTTP helpers ──────────────────────────────────────────────────────────────
@@ -775,7 +460,7 @@ async def _try_post(
 
 def _maybe_trigger_update_from_error(res: "httpx.Response") -> None:
     """A rejected/error response can't go through _handle_response (the caller
-    treats it as a failed post and must not touch criteria/schedule/wifi_push
+    treats it as a failed post and must not touch schedule/wifi_push
     from it) but may still carry min_version — e.g. a revoked token shouldn't
     also hide a mandatory update. Body may not be JSON at all; that's fine."""
     try:
@@ -845,25 +530,6 @@ async def _connectivity_ping_loop() -> None:
             continue
         ok = await _startup_connectivity_ping()
         delay = _PING_RECHECK_S if ok else min(delay * 2, _PING_RETRY_MAX_S)
-
-
-async def _mirror_batch(readings: list[dict]) -> None:
-    """Best-effort POST to the legacy secondary server. Never raises."""
-    if not _SECONDARY_INGEST_URL:
-        return
-    try:
-        async with httpx.AsyncClient(timeout=10) as client:
-            res = await client.post(
-                _SECONDARY_INGEST_URL,
-                headers={"Authorization": f"Bearer {_SECONDARY_AUTH_TOKEN}", "Content-Type": "application/json"},
-                json={"measurements": readings},
-            )
-        if not res.is_success:
-            print(f"[mirror] legacy server returned {res.status_code}")
-        else:
-            print(f"[mirror] legacy server received {len(readings)} reading(s)")
-    except Exception as e:
-        print(f"[mirror] legacy server unreachable: {e}")
 
 
 # ── OTA update ────────────────────────────────────────────────────────────────
@@ -1113,24 +779,54 @@ async def _wait_for_boundary(seconds: float) -> None:
         pass
 
 
+# School (stable-channel) units install updates only at night, outside school
+# hours, so a class never sees the flower restart or the unit go quiet (Martin,
+# 2026-11-28: 01:00-05:00 local time, stable only). The Pi's own time zone is
+# used. Outside the window the update simply waits: uploads keep coming (every
+# 15 min at most), and the first reply inside the window starts it. The server
+# can still push an urgent fix at once with "update_now": true. Dev units are
+# not held: they test releases straight away.
+UPDATE_WINDOW_HOURS = (1, 5)        # [start, end) in local hours
+_update_wait_logged_hour = None
+
+
+def _in_update_window(now: "datetime | None" = None) -> bool:
+    hour = (now or datetime.now().astimezone()).hour
+    start, end = UPDATE_WINDOW_HOURS
+    return start <= hour < end
+
+
 def _maybe_trigger_update(response: dict) -> None:
     """Check a server response's min_version, however it got here — a normal
     successful ingest, or a rejected/error response. A device with a revoked
     token or one hitting rate limits should still be able to learn it's
     outdated and self-heal, not just a device with a healthy token."""
+    global _update_wait_logged_hour
     min_ver = response.get("min_version")
-    if min_ver and _version_is_older_than(min_ver):
-        asyncio.create_task(_trigger_update())
+    if not (min_ver and _version_is_older_than(min_ver)):
+        return
+    if _channel() == "stable" and response.get("update_now") is not True and not _in_update_window():
+        hour = datetime.now().astimezone().strftime("%Y-%m-%d %H")
+        if hour != _update_wait_logged_hour:           # once an hour, not every upload
+            _update_wait_logged_hour = hour
+            start, end = UPDATE_WINDOW_HOURS
+            print(f"[OTA] v{min_ver} available; waiting for the night window "
+                  f"({start:02d}:00-{end:02d}:00 local) to install")
+        return
+    asyncio.create_task(_trigger_update())
 
 
 async def _handle_response(response: dict) -> None:
     """Process server directives from any successful ingest response."""
-    # Every successful upload carries the criteria; only a change is worth an SD write.
-    if response.get("criteria") and response["criteria"] != load_criteria():
-        save_criteria(response["criteria"])
     _maybe_trigger_update(response)
     _maybe_redetect(response)
     _maybe_open_bluetooth(response)
+    try:
+        # The school's real-time data choice and the unit's broker login;
+        # schoolair-mqtt follows the file (mqtt_server_config.py).
+        mqtt_server_config.save_from_reply(response)
+    except OSError as e:
+        print(f"[mqtt] could not save the server's mqtt settings: {e}")
     schedule = response.get("schedule")
     if schedule and "active_start" in schedule and "active_end" in schedule:
         new_window = {"start": schedule["active_start"], "end": schedule["active_end"]}
@@ -1138,7 +834,6 @@ async def _handle_response(response: dict) -> None:
             _settings_event.set()
     if response.get("wifi_push"):
         asyncio.create_task(_handle_wifi_push(response["wifi_push"]))
-    await _drain_alerts()
 
 
 # ── NTP correction ────────────────────────────────────────────────────────────
@@ -1213,7 +908,7 @@ async def _read_off_loop(read, *args):
     second normally, up to 10 s on a timeout, 15 s per aux driver, and 90 s when
     read_sensor() re-initialises the SEN6x. Run on the event loop, as it was,
     that froze the dashboard, uploads and the ping loop at every sample. One
-    read at a time: the read loop and _verify_all share the I2C bus."""
+    read at a time, so two reads never share the I2C bus."""
     global _sensor_lock
     if _sensor_lock is None:
         _sensor_lock = asyncio.Lock()
@@ -1298,7 +993,7 @@ async def _take_sample(active_sensors: list, recorded_at: str | None = None, kee
     per SAMPLE_SECONDS goes into the upload mean (or this one when `keep`,
     the upload-boundary sample), so incident-mode readings every 10 s don't
     weigh more in the 5/15-minute average than a calm minute does."""
-    global _last_kept_mono, _sensor_failing, _sensor_failing_since
+    global _last_kept_mono, _sensor_failing, _sensor_failing_since, _demo_in_window
     if recorded_at is None:
         recorded_at = datetime.now(timezone.utc).isoformat()
     try:
@@ -1333,6 +1028,8 @@ async def _take_sample(active_sensors: list, recorded_at: str | None = None, kee
     elif change == "end":
         print(f"[incident] steady for {_incident.cfg['steady_minutes']:g} min — back to every {SAMPLE_SECONDS}s")
 
+    if _demo.active():
+        _demo_in_window = True
     if keep or _last_kept_mono is None or now - _last_kept_mono >= SAMPLE_SECONDS - 1:
         _samples.append(data)
         _last_kept_mono = now
@@ -1340,17 +1037,18 @@ async def _take_sample(active_sensors: list, recorded_at: str | None = None, kee
 
 
 async def _run_read(settings: dict, active_sensors: list):
-    """Upload boundary: take one more sample, check it for breaches, and hand
-    the mean of this interval's samples to the upload loop.
+    """Upload boundary: take one more sample and hand the mean of this
+    interval's samples to the upload loop. If that sample fails, the
+    interval's earlier samples are still uploaded.
 
-    Alerts look at the boundary sample itself, as they did when it was the only
-    read: a mean would dilute the spike that verification then re-checks. If
-    that sample fails, the interval's earlier samples are still uploaded."""
-    global _pending_live, _samples
+    The unit raises no alerts itself (removed in 2.3.38, Martin 2026-12-01):
+    the event manager works on the uploaded readings, server side."""
+    global _pending_live, _samples, _demo_in_window
 
     recorded_at = datetime.now(timezone.utc).isoformat()
-    data = await _take_sample(active_sensors, recorded_at, keep=True)
+    await _take_sample(active_sensors, recorded_at, keep=True)
     samples, _samples = _samples, []
+    demo, _demo_in_window = _demo_in_window, False
     if not samples:
         if not _sen6x_missing():
             return  # no successful read this interval: nothing to send
@@ -1365,36 +1063,12 @@ async def _run_read(settings: dict, active_sensors: list):
         return
 
     entry = {"data": average_readings(samples), "recorded_at": recorded_at, "severity": 0}
-
-    criteria = load_criteria() if data is not None else []
-    if criteria:
-        sample_entry = {"data": data, "recorded_at": recorded_at, "severity": 0}
-        now = datetime.now(timezone.utc)
-        breaching: list[tuple[str, dict]] = []
-        for criterion in criteria:
-            metric    = criterion["metric"]
-            threshold = float(criterion["threshold"])
-            condition = criterion["condition"]
-            value     = extract_metric(data, metric)
-
-            if value is None:
-                continue
-            if not _breached(float(value), threshold, condition):
-                continue
-            if metric in _verifying:
-                continue
-
-            last_alert = alert_cooldown.get(metric)
-            if last_alert and (now - last_alert) < timedelta(hours=ALERT_COOLDOWN_HRS):
-                continue
-
-            print(f"[breach] {metric} = {value} ({condition} threshold {threshold})")
-            breaching.append((metric, criterion))
-
-        if breaching:
-            for metric, _ in breaching:
-                _verifying.add(metric)
-            asyncio.create_task(_verify_all(breaching, sample_entry))
+    if demo:
+        # Demo mode was on during this interval (kids blowing on a display
+        # unit): label the reading so the server can leave it out. It sits in
+        # data because only data survives the offline queue; the server keeps
+        # keys beside sen6x as they are (measurements.data).
+        entry["data"]["mode"] = "demo"
 
     # Signal upload loop — overwrites any previous unsent reading
     _pending_live = entry
@@ -1541,7 +1215,6 @@ async def _upload_loop() -> None:
             continue
 
         _update_credit(response)
-        asyncio.create_task(_mirror_batch([_format_reading(entry)]))
         await _handle_response(response)
         print(f"[upload] live reading sent (backlog: {backlog_count})")
         _set_led_ok()

@@ -1,8 +1,8 @@
 """tests/jobs/test_ingest.py
 
-Unit tests for jobs.ingest: scheduling intervals, breach detection,
-alert buffering, live-event signalling, write-through pipeline,
-credit management, and shared verification task with severity scoring.
+Unit tests for jobs.ingest: scheduling intervals, sampling, live-event
+signalling, write-through pipeline and credit management. (The unit's own
+alerts were removed in 2.3.38: the event manager works server side.)
 
 Run laptop-safe tests only:
     pytest -m "not hardware"
@@ -11,7 +11,7 @@ Run laptop-safe tests only:
 import asyncio
 import json
 import re
-from datetime import time, datetime, timezone, timedelta
+from datetime import time, datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -20,14 +20,9 @@ import jobs.ingest as ingest
 import db.queue as queue
 from jobs.ingest import (
     current_read_interval,
-    current_drain_interval,
     _seconds_to_next_boundary,
     _window_hours,
     validate_settings,
-    _breached,
-    _near_or_breached,
-    _buffer_alert,
-    _verify_all,
     _run_read,
     _try_post,
     _wait_for_live,
@@ -42,14 +37,10 @@ from jobs.ingest import (
     _trigger_update,
     _startup_connectivity_ping,
     _ensure_drain_jitter,
-    ALERT_NEAR_PCT,
-    ALERT_BUFFER_CAPACITY,
     VERSION,
     DRAIN_JITTER_MAX,
     READ_ACTIVE_SECONDS  as READ_ACTIVE,
     READ_IDLE_SECONDS    as READ_IDLE,
-    DRAIN_ACTIVE_SECONDS as DRAIN_ACTIVE,
-    DRAIN_IDLE_SECONDS   as DRAIN_IDLE,
 )
 
 S = {
@@ -62,7 +53,6 @@ S = {
 @pytest.fixture(autouse=True)
 def reset_ingest_state():
     """Clear mutable module-level state before and after each test."""
-    ingest._alert_buffer.clear()
     ingest._samples.clear()
     ingest._last_kept_mono     = None
     ingest._incident           = ingest.IncidentDetector()
@@ -74,13 +64,10 @@ def reset_ingest_state():
     ingest._update_in_progress = False
     ingest._settings           = dict(S)
     ingest._settings_event     = None
-    ingest._verifying.clear()
-    ingest.alert_cooldown.clear()
     ingest._sensor_failing     = False
     ingest._sensor_failing_since = None
     ingest._sensor_lock        = None
     yield
-    ingest._alert_buffer.clear()
     ingest._samples.clear()
     ingest._last_kept_mono     = None
     ingest._incident           = ingest.IncidentDetector()
@@ -92,7 +79,6 @@ def reset_ingest_state():
     ingest._update_in_progress = False
     ingest._settings           = dict(S)
     ingest._settings_event     = None
-    ingest._verifying.clear()
     ingest._sensor_failing     = False
     ingest._sensor_failing_since = None
     ingest._sensor_lock        = None
@@ -123,18 +109,6 @@ def test_read_midnight_crossing():
     assert current_read_interval(night, time(23, 0)) == READ_ACTIVE
     assert current_read_interval(night, time(2, 0))  == READ_ACTIVE
     assert current_read_interval(night, time(12, 0)) == READ_IDLE
-
-
-# ── Drain interval ─────────────────────────────────────────────────────────────
-
-def test_drain_inside_window():
-    assert current_drain_interval(S, time(9, 0)) == DRAIN_ACTIVE
-
-def test_drain_before_window():
-    assert current_drain_interval(S, time(6, 59)) == DRAIN_IDLE
-
-def test_drain_end_is_exclusive():
-    assert current_drain_interval(S, time(16, 0)) == DRAIN_IDLE
 
 
 # ── Clock-boundary sleep ───────────────────────────────────────────────────────
@@ -191,158 +165,6 @@ def test_validate_accepts_quarter_hour_boundaries():
 
 # ── Breach detection ───────────────────────────────────────────────────────────
 
-def test_breached_above_true_when_value_exceeds():
-    assert _breached(1001.0, 1000.0, "above") is True
-
-def test_breached_above_false_at_exactly_threshold():
-    assert _breached(1000.0, 1000.0, "above") is False
-
-def test_breached_above_false_when_below():
-    assert _breached(999.0, 1000.0, "above") is False
-
-def test_breached_below_true_when_value_under():
-    assert _breached(9.0, 10.0, "below") is True
-
-def test_breached_below_false_at_exactly_threshold():
-    assert _breached(10.0, 10.0, "below") is False
-
-def test_breached_below_false_when_above():
-    assert _breached(11.0, 10.0, "below") is False
-
-
-def test_near_or_breached_exactly_at_threshold_above():
-    assert _near_or_breached(1000.0, 1000.0, "above") is True
-
-def test_near_or_breached_exactly_at_threshold_below():
-    assert _near_or_breached(10.0, 10.0, "below") is True
-
-def test_near_or_breached_within_margin_above():
-    margin = 1000.0 * ALERT_NEAR_PCT / 100
-    assert _near_or_breached(1000.0 - margin, 1000.0, "above") is True
-
-def test_near_or_breached_outside_margin_above():
-    margin = 1000.0 * ALERT_NEAR_PCT / 100
-    assert _near_or_breached(1000.0 - margin - 1, 1000.0, "above") is False
-
-def test_near_or_breached_within_margin_below():
-    margin = 10.0 * ALERT_NEAR_PCT / 100
-    assert _near_or_breached(10.0 + margin, 10.0, "below") is True
-
-def test_near_or_breached_outside_margin_below():
-    margin = 10.0 * ALERT_NEAR_PCT / 100
-    assert _near_or_breached(10.0 + margin + 1, 10.0, "below") is False
-
-
-# ── Alert buffer ───────────────────────────────────────────────────────────────
-
-def test_buffer_alert_appends_to_in_memory_buffer(tmp_db):
-    alert = {
-        "metric": "co2", "value": 1500, "threshold": 800,
-        "recorded_at": "2026-06-23T10:00:00+00:00",
-    }
-    _buffer_alert(alert)
-    assert len(ingest._alert_buffer) == 1
-    assert queue.get_pending_alerts() == []   # SQLite must not be touched yet
-
-
-def test_buffer_alert_flushes_to_sqlite_at_capacity(tmp_db):
-    alert = {
-        "metric": "co2", "value": 1500, "threshold": 800,
-        "recorded_at": "2026-06-23T10:00:00+00:00",
-    }
-    for _ in range(ALERT_BUFFER_CAPACITY):
-        _buffer_alert(alert)
-    assert ingest._alert_buffer == []
-    assert len(queue.get_pending_alerts()) == ALERT_BUFFER_CAPACITY
-
-
-# ── Shared verification task (_verify_all) ────────────────────────────────────
-
-_CO2_CRITERION = {
-    "metric": "co2", "threshold": 1000.0, "condition": "above", "severity": "warning",
-}
-_TEMP_CRITERION = {
-    "metric": "temp", "threshold": 30.0, "condition": "above", "severity": "warning",
-}
-
-def _breach_entry(co2=1500, temp=32.0):
-    return {
-        "data": {"sen6x": {"co2": co2, "temp": temp}},
-        "recorded_at": "2026-06-23T10:00:00+00:00",
-        "severity": 0,
-    }
-
-def _low_read():
-    return {"sen6x": {"co2": 400.0, "temp": 20.0}}
-
-def _high_read():
-    return {"sen6x": {"co2": 1200.0, "temp": 35.0}}
-
-
-async def test_verify_all_fluke_sets_severity_1():
-    """Both stage-1 reads low → fluke, severity=1, no stage-2, verifying cleared."""
-    entry = _breach_entry()
-    ingest._verifying.update(["co2", "temp"])
-
-    with patch("asyncio.sleep", new_callable=AsyncMock), \
-         patch("jobs.ingest.read_sensor", side_effect=[_low_read(), _low_read()]), \
-         patch("jobs.ingest.state"):
-        await _verify_all([("co2", _CO2_CRITERION), ("temp", _TEMP_CRITERION)], entry)
-
-    assert entry["severity"] == 1
-    assert not ingest._verifying, "_verifying must be cleared on completion"
-
-
-async def test_verify_all_momentary_r3_stored_in_sqlite(tmp_db):
-    """Stage 1 both high, stage 2 both low → momentary event: T+1m stored in SQLite."""
-    entry = _breach_entry()
-    ingest._verifying.update(["co2"])
-
-    reads = [_high_read(), _high_read(), _low_read(), _low_read()]
-    with patch("asyncio.sleep", new_callable=AsyncMock), \
-         patch("jobs.ingest.read_sensor", side_effect=reads), \
-         patch("jobs.ingest.state"):
-        await _verify_all([("co2", _CO2_CRITERION)], entry)
-
-    # severity = 1 (baseline) + 1 (r1 high) + 1 (r2 high) = 3
-    assert entry["severity"] == 3
-    assert queue.count_pending() == 1, "T+1m read must be stored in SQLite for momentary event"
-    row = queue.get_pending(limit=1)[0]
-    assert json.loads(row["data"]) == _low_read()
-
-
-async def test_verify_all_alert_sends_on_persistent_breach():
-    """Stage 1 both high, stage 2 one high → persistent breach, alert sent."""
-    entry = _breach_entry()
-    ingest._verifying.update(["co2"])
-
-    reads = [_high_read(), _high_read(), _high_read(), _low_read()]
-    with patch("asyncio.sleep", new_callable=AsyncMock), \
-         patch("jobs.ingest.read_sensor", side_effect=reads), \
-         patch("jobs.ingest.state"), \
-         patch("jobs.ingest._send_or_queue_alert", new_callable=AsyncMock) as mock_send, \
-         patch.dict("os.environ", {"NEW_AUTH_TOKEN": "tok"}):
-        await _verify_all([("co2", _CO2_CRITERION)], entry)
-
-    # severity = 1 + 1 + 1 + 2 = 5
-    assert entry["severity"] == 5
-    assert mock_send.call_count == 1
-    assert not ingest._verifying
-
-
-async def test_verify_all_clears_verifying_on_sensor_error():
-    """Even when a sensor read fails mid-task, _verifying must be cleared."""
-    entry = _breach_entry()
-    ingest._verifying.add("co2")
-
-    with patch("asyncio.sleep", new_callable=AsyncMock), \
-         patch("jobs.ingest.read_sensor", side_effect=RuntimeError("sensor off")), \
-         patch("jobs.ingest.state"):
-        await _verify_all([("co2", _CO2_CRITERION)], entry)
-
-    assert not ingest._verifying
-
-
 # ── _run_read signals live event ───────────────────────────────────────────────
 
 async def test_run_read_sets_pending_live_and_signals_event():
@@ -350,7 +172,6 @@ async def test_run_read_sets_pending_live_and_signals_event():
     ingest._live_event = asyncio.Event()
 
     with patch("jobs.ingest.read_sensor", return_value={"sen6x": {"co2": 400}}), \
-         patch("jobs.ingest.load_criteria", return_value=[]), \
          patch("jobs.ingest.state"):
         await _run_read(S, [])
 
@@ -421,7 +242,6 @@ async def test_run_read_uploads_the_mean_of_the_intervals_samples():
                             {"sen6x": {"co2": 700, "pm25": 2.0}}])
 
     with patch("jobs.ingest.read_sensor", return_value={"sen6x": {"co2": 800, "pm25": 3.0}}), \
-         patch("jobs.ingest.load_criteria", return_value=[]), \
          patch("jobs.ingest.state"):
         await _run_read(S, [])
 
@@ -439,27 +259,6 @@ async def test_run_read_still_uploads_earlier_samples_when_boundary_read_fails()
 
     assert ingest._pending_live["data"] == {"sen6x": {"co2": 650}}
     assert ingest._live_event.is_set()
-
-
-async def test_run_read_checks_alerts_on_the_boundary_sample_not_the_mean():
-    """A spike at the boundary is what verification re-checks; the mean would hide it."""
-    ingest._live_event = asyncio.Event()
-    ingest._samples.extend([{"sen6x": {"co2": 400}}] * 4)
-    criterion = {"metric": "co2", "threshold": 1000, "condition": "above", "severity": "warning"}
-    verified = []
-
-    async def fake_verify(breaching, entry):
-        verified.append(entry)
-
-    with patch("jobs.ingest.read_sensor", return_value={"sen6x": {"co2": 1400}}), \
-         patch("jobs.ingest.load_criteria", return_value=[criterion]), \
-         patch("jobs.ingest._verify_all", side_effect=fake_verify), \
-         patch("jobs.ingest.state"):
-        await _run_read(S, [])
-        await asyncio.sleep(0)
-
-    assert ingest._pending_live["data"] == {"sen6x": {"co2": 600}}
-    assert verified[0]["data"] == {"sen6x": {"co2": 1400}}
 
 
 async def test_take_sample_publishes_locally_and_keeps_the_sample():
@@ -506,7 +305,7 @@ async def test_a_slow_sensor_read_does_not_block_the_event_loop():
 
 
 async def test_sensor_reads_never_overlap():
-    """The read loop and alert verification share the I2C bus."""
+    """Two sensor reads never run at once: they would share the I2C bus."""
     import threading, time
     active, overlaps = [0], [0]
     guard = threading.Lock()
@@ -1033,32 +832,10 @@ async def test_startup_ping_skips_drain_when_credit_zero(monkeypatch, tmp_db, tm
 
 # ── _handle_response ──────────────────────────────────────────────────────────
 
-async def test_handle_response_saves_criteria():
-    """Criteria list in response is persisted to disk."""
-    criteria = [{"metric": "co2", "threshold": 1000, "condition": "above", "severity": "warning"}]
-    with patch("jobs.ingest.save_criteria") as mock_save, \
-         patch("jobs.ingest.load_criteria", return_value=[]), \
-         patch("jobs.ingest._drain_alerts", new_callable=AsyncMock):
-        await _handle_response({"criteria": criteria})
-    mock_save.assert_called_once_with(criteria)
-
-
-async def test_handle_response_does_not_rewrite_unchanged_criteria():
-    """Every upload response carries the criteria — rewriting the same file on
-    each one was the app's most frequent routine SD write."""
-    criteria = [{"metric": "co2", "threshold": 1000, "condition": "above", "severity": "warning"}]
-    with patch("jobs.ingest.save_criteria") as mock_save, \
-         patch("jobs.ingest.load_criteria", return_value=list(criteria)), \
-         patch("jobs.ingest._drain_alerts", new_callable=AsyncMock):
-        await _handle_response({"criteria": criteria})
-    mock_save.assert_not_called()
-
-
 async def test_handle_response_schedules_update_when_min_version_newer():
     """min_version higher than running version → update task scheduled."""
     tasks = []
-    with patch("jobs.ingest._drain_alerts", new_callable=AsyncMock), \
-         patch("asyncio.create_task", side_effect=tasks.append):
+    with patch("asyncio.create_task", side_effect=tasks.append):
         await _handle_response({"min_version": "99.0.0"})
     assert len(tasks) >= 1
 
@@ -1066,8 +843,7 @@ async def test_handle_response_schedules_update_when_min_version_newer():
 async def test_handle_response_no_update_when_min_version_met():
     """min_version at or below running version → no update task."""
     tasks = []
-    with patch("jobs.ingest._drain_alerts", new_callable=AsyncMock), \
-         patch("asyncio.create_task", side_effect=tasks.append):
+    with patch("asyncio.create_task", side_effect=tasks.append):
         await _handle_response({"min_version": "1.0.0"})
     assert len(tasks) == 0
 
@@ -1077,8 +853,7 @@ async def test_handle_response_applies_schedule(tmp_path, monkeypatch):
     monkeypatch.setattr(ingest, "SETTINGS_PATH", tmp_path / "config" / "settings.json")
     ingest._settings = {"active_window": {"start": "07:00", "end": "16:00"}}
 
-    with patch("jobs.ingest._drain_alerts", new_callable=AsyncMock):
-        await _handle_response({"schedule": {"active_start": "08:00", "active_end": "17:00"}})
+    await _handle_response({"schedule": {"active_start": "08:00", "active_end": "17:00"}})
 
     assert ingest._settings["active_window"] == {"start": "08:00", "end": "17:00"}
 
@@ -1089,8 +864,7 @@ async def test_handle_response_fires_settings_event_on_schedule_change(tmp_path,
     ingest._settings       = {"active_window": {"start": "07:00", "end": "16:00"}}
     ingest._settings_event = asyncio.Event()
 
-    with patch("jobs.ingest._drain_alerts", new_callable=AsyncMock):
-        await _handle_response({"schedule": {"active_start": "08:00", "active_end": "17:00"}})
+    await _handle_response({"schedule": {"active_start": "08:00", "active_end": "17:00"}})
 
     assert ingest._settings_event.is_set()
 
@@ -1101,8 +875,7 @@ async def test_handle_response_no_event_when_schedule_unchanged(tmp_path, monkey
     ingest._settings       = {"active_window": {"start": "07:00", "end": "16:00"}}
     ingest._settings_event = asyncio.Event()
 
-    with patch("jobs.ingest._drain_alerts", new_callable=AsyncMock):
-        await _handle_response({"schedule": {"active_start": "07:00", "active_end": "16:00"}})
+    await _handle_response({"schedule": {"active_start": "07:00", "active_end": "16:00"}})
 
     assert not ingest._settings_event.is_set()
 
@@ -1110,8 +883,7 @@ async def test_handle_response_no_event_when_schedule_unchanged(tmp_path, monkey
 async def test_handle_response_no_update_when_min_version_null():
     """min_version=None → no update task."""
     tasks = []
-    with patch("jobs.ingest._drain_alerts", new_callable=AsyncMock), \
-         patch("asyncio.create_task", side_effect=tasks.append):
+    with patch("asyncio.create_task", side_effect=tasks.append):
         await _handle_response({"min_version": None})
     assert len(tasks) == 0
 
@@ -1212,12 +984,10 @@ async def test_the_first_reading_after_a_start_is_uploaded(monkeypatch):
         return {"credit_bytes": 0}
 
     with patch("jobs.ingest.read_sensor", return_value={"sen6x": {"co2": 512}}), \
-         patch("jobs.ingest.load_criteria", return_value=[]), \
          patch("jobs.ingest.state"), \
          patch("jobs.ingest.queue.count_pending", return_value=0), \
          patch("jobs.ingest._try_post", side_effect=fake_post), \
          patch("jobs.ingest._handle_response", new_callable=AsyncMock), \
-         patch("jobs.ingest._mirror_batch", new_callable=AsyncMock), \
          patch("jobs.ingest._confirm_update_if_pending"):
         await _run_read(S, [])                   # the read loop's first boundary
         task = asyncio.create_task(ingest._upload_loop())
@@ -1609,3 +1379,68 @@ def test_get_led_state_reads_the_word_and_tolerates_a_missing_file(monkeypatch, 
     assert ingest._get_led_state() is None
     f.write_text("thinking\n")
     assert ingest._get_led_state() == "thinking"
+
+
+# ── night install window (stable units, Martin 2026-11-28) ───────────────────
+
+@pytest.fixture(autouse=True)
+def _inside_update_window(request, monkeypatch):
+    """The older tests above expect an update at once: run them inside the
+    window. The window tests below switch this off with @night_window."""
+    if "night_window" not in request.keywords:
+        monkeypatch.setattr(ingest, "_in_update_window", lambda now=None: True)
+
+
+night_window = pytest.mark.night_window
+
+
+@night_window
+@pytest.mark.parametrize("hour,inside", [(0, False), (1, True), (3, True), (4, True), (5, False),
+                                          (9, False), (14, False), (23, False)])
+def test_window_is_one_to_five_local(hour, inside):
+    assert ingest._in_update_window(datetime(2026, 11, 28, hour, 30)) is inside
+
+
+def _triggered(response, monkeypatch, channel, in_window):
+    monkeypatch.setattr(ingest, "_channel", lambda: channel)
+    monkeypatch.setattr(ingest, "_in_update_window", lambda now=None: in_window)
+    monkeypatch.setattr(ingest, "_update_wait_logged_hour", None)
+    tasks = []
+
+    def fake_task(coro):
+        tasks.append(coro)
+        coro.close()                       # never run the real updater
+    with patch("asyncio.create_task", side_effect=fake_task):
+        ingest._maybe_trigger_update(response)
+    return len(tasks)
+
+
+@night_window
+def test_school_unit_waits_for_the_night(monkeypatch, capsys):
+    assert _triggered({"min_version": "99.0.0"}, monkeypatch, "stable", in_window=False) == 0
+    assert "waiting for the night window (01:00-05:00 local)" in capsys.readouterr().out
+
+
+@night_window
+def test_school_unit_updates_inside_the_window(monkeypatch):
+    assert _triggered({"min_version": "99.0.0"}, monkeypatch, "stable", in_window=True) == 1
+
+
+@night_window
+def test_urgent_fix_goes_at_once(monkeypatch):
+    assert _triggered({"min_version": "99.0.0", "update_now": True}, monkeypatch, "stable", in_window=False) == 1
+
+
+@night_window
+def test_dev_unit_is_not_held(monkeypatch):
+    assert _triggered({"min_version": "99.0.0"}, monkeypatch, "dev", in_window=False) == 1
+
+
+@night_window
+def test_the_wait_is_logged_once_an_hour_not_every_upload(monkeypatch, capsys):
+    _triggered({"min_version": "99.0.0"}, monkeypatch, "stable", in_window=False)
+    capsys.readouterr()
+    tasks = []
+    with patch("asyncio.create_task", side_effect=tasks.append):
+        ingest._maybe_trigger_update({"min_version": "99.0.0"})
+    assert capsys.readouterr().out == "" and tasks == []

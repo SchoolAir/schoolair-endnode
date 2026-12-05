@@ -1,0 +1,21 @@
+[Unit]
+Description=SchoolAir sound commands (experiment): claps, knocks, whistles; no audio is stored
+After=sound.target
+
+[Service]
+User=admin
+Group=audio
+ExecStart=/usr/bin/python3 /home/admin/sound/sound_listener.py
+Restart=on-failure
+RestartSec=10
+# A drive down can take about 60 s; the listener finishes it before exiting
+TimeoutStopSec=180
+# Keep the single-core Zero W free for the motor and the sensor
+Nice=10
+CPUQuota=40%
+# Own runtime folder for sound_event.json (not /run/schoolair, which is the endnode's)
+RuntimeDirectory=schoolair-sound
+RuntimeDirectoryPreserve=yes
+
+[Install]
+WantedBy=multi-user.target

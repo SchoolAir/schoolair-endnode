@@ -3,7 +3,7 @@
 #
 # Units carry a channel in /etc/schoolair-channel: "dev" (the bench unit) or
 # "stable" (school units; also the default when the file is missing). Stable
-# units update only when the server raises SCHOOLAIR_MIN_VERSION. Dev units
+# units update at night on rollout.json's schedule (nightly_update.py). Dev units
 # run this once an hour (deploy/schoolair-dev-update.timer): it reads the
 # VERSION on the dev branch on GitHub and, when that is newer than the
 # installed one, runs schoolair-update, which on a dev unit installs from the
@@ -32,7 +32,9 @@ installed="$(grep -m1 '^VERSION' "$INSTALLED" 2>/dev/null | sed -nE 's/.*"([^"]+
 # Fetched whole, then searched: `curl | grep -m1` makes grep close the pipe
 # early and curl log "(23) Failure writing output" on every hourly run.
 remote_src="$(curl -fsSL --max-time 20 "$RAW" || true)"
-remote="$(printf '%s\n' "$remote_src" | grep -m1 '^VERSION' | sed -nE 's/.*"([^"]+)".*/\1/p' || true)"
+# A here-string, not printf | grep -m1: grep stops at the first match and printf
+# then logs "write error: Broken pipe" on every run.
+remote="$(grep -m1 '^VERSION' <<< "$remote_src" | sed -nE 's/.*"([^"]+)".*/\1/p' || true)"
 if [ -z "$installed" ] || [ -z "$remote" ]; then
     echo "could not read versions (installed='${installed}', dev='${remote}') — skipping"
     exit 0

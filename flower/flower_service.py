@@ -35,9 +35,28 @@ fast both ways, so it is not mistaken for a reading. No fresh reading, no nod,
 so a still flower means the sensor or the flower has stopped. See
 calibration.json "heartbeat".
 
+Status motions (STATUS-MOTIONS.md in SchoolAir/schoolair, hardware/wilting-flower):
+the flower has no LED, so its movements say what a height cannot. A still flower
+is always a reading; a moving flower is telling you something else. Built so far:
+  1 waiting for setup   the endnode has no AUTH_TOKEN: wilted, an upward nod (6 mm,
+                        1 s at the top) every 20 s (every 60 s after 30 min), readings ignored
+  4 normal service      height = air quality, no gestures (the heartbeat stays off)
+  5 sensor fault        no valid reading for 2 min: hold the height, shiver (0.8 mm x 3)
+                        every 60 s
+  7 factory reset       the token goes away: back to state 1, no reboot needed
+  rollback              the updater wrote ROLLBACK_FLAG after undoing a failed update:
+                        one bounce (down 6 mm, straight back up) at the next valid reading
+Off switch, checked every few seconds, no restart needed: "status_motions":
+{"enabled": false} in calibration.json, or an empty file named flower-quiet on the SD
+card's boot partition. Off = exactly the behaviour before. On by default since
+2026-11-27 (Martin): a calibration.json without the block counts as on. Sizes tuned
+on the bench on 2026-11-26.
+
 Usage:
   flower_service.py                 run forever (what the systemd unit does)
   flower_service.py --nod           one nod, then exit
+  flower_service.py --shiver        one shiver, then exit
+  flower_service.py --status-motions [on|off]   show, or switch the status motions
   flower_service.py --once          one read-score-move cycle, then exit
   flower_service.py --score         print the latest reading and the height it maps to
   flower_service.py --goto 40       move to 40 mm and exit (assumes position is known)
@@ -85,13 +104,181 @@ def demo_mode():
     exists, and the flower polls and smooths faster (mapping.demo). Checked on every
     cycle so it can be toggled by hand without restarting anything."""
     return os.path.exists(DEMO_FLAG)
+# Status motions. The endnode is set up once its .env holds an AUTH_TOKEN (the same
+# test its registration wizard makes); a factory reset or a fresh image clears it.
+ENDNODE_ENV = os.environ.get("SCHOOLAIR_ENV", "/home/admin/schoolair/.env")
+# An empty file with this name on the boot partition turns the status motions off:
+# anyone can make it by putting the card in a computer, no SSH needed.
+QUIET_FILES = tuple(os.environ.get("FLOWER_QUIET_FILES", "/boot/firmware/flower-quiet:/boot/flower-quiet").split(":"))
+# Written by the endnode updater after it rolled a failed update back (Martin,
+# 2026-11-27: updates run at night and stay invisible; only a rollback shows). The
+# flower answers with one bounce, "I'm back and fine", once it is at a valid reading
+# again, then deletes the file (or remembers its time if it may not).
+ROLLBACK_FLAG = os.environ.get("FLOWER_ROLLBACK_FLAG", os.path.join(HERE, "rolled-back"))
+
+# Raised by the endnode (device_identity.py) when this card's .env belongs to another
+# Pi, e.g. a card cloned from a registered unit: its AUTH_TOKEN is not this unit's.
+IDENTITY_MISMATCH = os.environ.get("SCHOOLAIR_IDENTITY_MISMATCH", "/run/schoolair/identity-mismatch")
+
+def endnode_set_up(path=None):
+    """True once the endnode is registered: the same test as its ssh_register.py, a
+    non-empty AUTH_TOKEN and no identity mismatch (a clone is not set up). If the .env
+    can't be read for any reason other than not existing, answer True: normal
+    service is the safe default."""
+    if os.path.exists(IDENTITY_MISMATCH):
+        return False
+    try:
+        with open(path or ENDNODE_ENV) as f:
+            for line in f:
+                if line.startswith("AUTH_TOKEN="):
+                    return bool(line[len("AUTH_TOKEN="):].strip())
+        return False
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+def led_service_running():
+    """Is the endnode's status LED daemon active? A flower unit has no LED (since
+    2026-11-07), and a gesture every 20 s should not wait 3 s for one that isn't there.
+    Unsure (no systemctl) counts as running."""
+    import subprocess
+    try:
+        return subprocess.run(["systemctl", "is-active", "--quiet", "schoolair-led"], timeout=5).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return True
+
+def status_motions_on(cal):
+    """The off switch, read fresh from calibration.json so it works without a restart."""
+    if any(os.path.exists(q) for q in QUIET_FILES):
+        return False
+    try:
+        block = load_cal().get("status_motions", {})
+    except (OSError, ValueError):
+        block = cal.get("status_motions", {})
+    return bool(block.get("enabled", True))     # absent = on since 2026-11-27 (Martin)
+
 LED_YIELD_S = 3.0      # the LED daemon polls the flag about once a second; 1.5 s lost a race on 2026-10-01
 MOVE_GRACE_S = 3.0
 WAVE_CHAIN = 9998      # pigpio wave_tx_at(): a chain of several waves is playing (a one-wave chain reports that wave's id)
 WAVE_NONE = 9999       # pigpio wave_tx_at(): nothing is playing
+# A foreign wave id must be seen this many polls in a row (0.1 s apart) before a
+# move counts as replaced. pigpiod now and then names a wave nobody created for a
+# single poll (bench .242, 2026-11-26 22:55 and 23:13: "wave 1" with no other
+# client running, each followed by a needless blind home onto the stop). A real
+# takeover, such as the LED's breathing wave, keeps playing and is still caught.
+FOREIGN_POLLS = 3
 
 class MoveInterrupted(RuntimeError):
     """The step pattern stopped before the move was complete; the position is unknown."""
+
+# ---------------------------------------------------------------- wave trap
+# The "wave 1" answers of 2026-11-26 are not understood yet, and the debounce above
+# would hide them. So every odd answer, tolerated or not, and every move that runs
+# past its deadline leaves one JSON file in TRAP_DIR: every poll of that move, a
+# burst of fast re-reads taken right after the odd answer, and a snapshot of the
+# system at that moment (who is connected to pigpiod, CPU and power state, the
+# pigpiod journal). Best effort: a trap never raises and never slows the move,
+# because the snapshot runs in a thread and does not use pigpio.
+TRAP_DIR = os.environ.get("FLOWER_TRAP_DIR", os.path.join(HERE, "traps"))
+TRAP_KEEP = 50          # newest files kept
+TRAP_FAST_READS = 10    # extra wave_tx_at() reads, 5 ms apart, after an odd answer
+
+def _cmd(args, timeout=5, tail=200):
+    import subprocess
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        return "\n".join((r.stdout + r.stderr).splitlines()[-tail:])
+    except Exception as e:
+        return f"failed: {e}"
+
+def system_snapshot():
+    """What else was going on. Runs as the service user (admin): `ss` names only
+    admin's own processes, and dmesg or the journal may be refused; that is fine."""
+    snap = {"time": time.strftime("%Y-%m-%d %H:%M:%S")}
+    try:
+        with open("/proc/loadavg") as f:
+            snap["loadavg"] = f.read().strip()
+    except Exception as e:
+        snap["loadavg"] = f"failed: {e}"
+    snap["pigpiod_sockets"] = _cmd(["ss", "-tnp", "( sport = :8888 or dport = :8888 )"])
+    snap["throttled"] = _cmd(["vcgencmd", "get_throttled"])
+    snap["ps"] = _cmd(["ps", "-eo", "pid,ppid,user,etime,pcpu,cmd"], tail=400)
+    snap["pigpiod_journal"] = _cmd(["journalctl", "-u", "pigpiod", "--since", "-60s", "--no-pager", "-o", "short-precise"])
+    snap["dmesg"] = _cmd(["dmesg", "-T"], tail=40)
+    for name, path in (("moving_flag", MOVING_FLAG), ("led_request", LED_REQUEST_FILE)):
+        try:
+            with open(path) as f:
+                snap[name] = f.read().strip()
+        except OSError:
+            snap[name] = None
+    return snap
+
+class WaveTrap:
+    """Collects one move's polls; write() saves them only if something odd was seen."""
+    def __init__(self, wid, chain, expected_s, steps, us):
+        self.info = {"wid": wid, "chain": chain, "expected_s": round(expected_s, 3),
+                     "steps": steps, "us": us, "started": time.strftime("%Y-%m-%d %H:%M:%S")}
+        self.t0 = time.monotonic()
+        self.polls = []         # [t, busy, at]
+        self.bursts = []        # {"t", "reads": [[t, at, micros, cbs], ...]}
+        self.snap = {}
+        self._thread = None
+
+    def poll(self, busy, at):
+        if len(self.polls) < 5000:            # a full 73.5 mm home is about 600 polls
+            self.polls.append([round(time.monotonic() - self.t0, 3), busy, at])
+
+    def odd(self, pi):
+        """An odd answer: re-read fast now, and start the system snapshot once."""
+        try:
+            reads = []
+            for _ in range(TRAP_FAST_READS):
+                row = [round(time.monotonic() - self.t0, 4), pi.wave_tx_at()]
+                for name in ("wave_get_micros", "wave_get_cbs"):
+                    try:
+                        row.append(getattr(pi, name)())
+                    except Exception:
+                        row.append(None)
+                reads.append(row)
+                time.sleep(0.005)
+            if len(self.bursts) < 50:
+                self.bursts.append({"t": reads[0][0], "reads": reads})
+        except Exception as e:
+            self.bursts.append({"error": str(e)})
+        if self._thread is None:
+            import threading
+            def take():
+                try:
+                    self.snap.update(system_snapshot())
+                except Exception as e:
+                    self.snap["error"] = str(e)
+            self._thread = threading.Thread(target=take, daemon=True)
+            self._thread.start()
+
+    def write(self, outcome):
+        """Save the trap file in the background. outcome: tolerated, aborted, deadline."""
+        import threading
+        def save():
+            try:
+                if self._thread is not None:
+                    self._thread.join(20)
+                os.makedirs(TRAP_DIR, exist_ok=True)
+                rec = dict(self.info, outcome=outcome, elapsed_s=round(time.monotonic() - self.t0, 3),
+                           polls=self.polls, bursts=self.bursts, system=self.snap)
+                path = os.path.join(TRAP_DIR, time.strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}-{outcome}.json")
+                with open(path + ".tmp", "w") as f:
+                    json.dump(rec, f, indent=1)
+                os.replace(path + ".tmp", path)
+                log.warning("wave trap saved: %s", path)
+                old = sorted(n for n in os.listdir(TRAP_DIR) if n.endswith(".json"))
+                for n in old[:-TRAP_KEEP]:
+                    os.remove(os.path.join(TRAP_DIR, n))
+            except Exception as e:
+                log.warning("wave trap not saved (%s)", e)
+        t = threading.Thread(target=save, daemon=True)
+        t.start()
+        return t
 
 def raise_moving_flag():
     try:
@@ -128,8 +315,10 @@ class Stepper:
         for p in self.pins:
             self.pi.write(p, 0)
 
-    def move(self, mm, direction, us, full=False):
-        """Move |mm| in 'up' or 'down'. Blocks until done. Returns the mm actually commanded."""
+    def move(self, mm, direction, us, full=False, flag=True):
+        """Move |mm| in 'up' or 'down'. Blocks until done. Returns the mm actually commanded.
+        flag=False: the caller already holds the moving flag (a gesture of several
+        short moves raises it once, so it waits for the LED once, not before each move)."""
         seq = FULL if full else HALF
         steps_per_rev = 2048 if full else 4096
         if direction == "up":
@@ -138,7 +327,7 @@ class Stepper:
         cycles = steps // len(seq)
         if cycles == 0:
             return 0.0
-        flagged = raise_moving_flag()
+        flagged = raise_moving_flag() if flag else False
         try:
             if flagged:
                 time.sleep(LED_YIELD_S)          # let the LED daemon step off the waves
@@ -157,18 +346,44 @@ class Stepper:
                 remaining -= n
             expected_s = cycles * len(seq) * us / 1e6
             deadline = time.monotonic() + expected_s + MOVE_GRACE_S
+            trap = WaveTrap(wid, chain, expected_s, cycles * len(seq), us)
+            outcome = None                       # set when this move must leave a trap file
             self.pi.wave_chain(chain)
-            while self.pi.wave_tx_busy():
-                # Ours is being played if pigpiod names our wave or a chain (9998);
-                # 9999 means it just finished. Anything else replaced us.
-                at = self.pi.wave_tx_at()
-                if at not in (wid, WAVE_CHAIN, WAVE_NONE):
-                    self._abort(wid)
-                    raise MoveInterrupted(f"another pigpio client replaced the step pattern (wave {at}) mid-move")
-                if time.monotonic() > deadline:
-                    self._abort(wid)
-                    raise MoveInterrupted(f"step pattern still busy {MOVE_GRACE_S:.0f} s after its {expected_s:.0f} s should have ended")
-                time.sleep(0.1)
+            foreign, t0 = 0, time.monotonic()
+            try:
+                while True:
+                    busy = self.pi.wave_tx_busy()
+                    if not busy:
+                        trap.poll(busy, None)
+                        break
+                    # Ours is being played if pigpiod names our wave or a chain (9998);
+                    # 9999 means it just finished. Anything else, seen FOREIGN_POLLS
+                    # times in a row, replaced us; a single odd answer is logged only.
+                    at = self.pi.wave_tx_at()
+                    trap.poll(busy, at)
+                    if at in (wid, WAVE_CHAIN, WAVE_NONE):
+                        foreign = 0
+                    else:
+                        foreign += 1
+                        outcome = outcome or "tolerated"
+                        trap.info["odd_ids"] = sorted(set(trap.info.get("odd_ids", [])) | {at})
+                        trap.info["odd_is_wid_plus_1"] = at == wid + 1
+                        log.warning("wave_tx_at() named wave %s (ours is %s) %.1f s into a %.1f s move, %d of %d",
+                                    at, wid, time.monotonic() - t0, expected_s, foreign, FOREIGN_POLLS)
+                        trap.odd(self.pi)
+                        if foreign >= FOREIGN_POLLS:
+                            outcome = "aborted"
+                            self._abort(wid)
+                            raise MoveInterrupted(f"another pigpio client replaced the step pattern (wave {at}) mid-move")
+                    if time.monotonic() > deadline:
+                        outcome = "deadline"
+                        trap.odd(self.pi)
+                        self._abort(wid)
+                        raise MoveInterrupted(f"step pattern still busy {MOVE_GRACE_S:.0f} s after its {expected_s:.0f} s should have ended")
+                    time.sleep(0.1)
+            finally:
+                if outcome:
+                    trap.write(outcome)
             self.release()
             self.pi.wave_delete(wid)
         finally:
@@ -334,7 +549,7 @@ class Flower:
         # working down speed is fast (the bench runs 1.5 ms since 2026-10-01).
         self.home_us = mv.get("home_us", max(mv["down_us"], 3000))
 
-    def _save(self, state="known", note=None):
+    def _save(self, state="known", note=None, activity=None):
         # Re-read the file and change only the position keys, so an edit made to
         # calibration.json while the service runs (a new table, a new speed) is
         # never overwritten by this process's stale in-memory copy.
@@ -343,13 +558,27 @@ class Flower:
         fresh["position_state"] = state
         if note:
             fresh["position_note"] = note
+        # What the flower is doing right now, for displays (the endnode's MQTT
+        # flower_activity): "homing", "nod", "status nod", "shiver", "bounce", or
+        # "moving" for a move to a reading. The climb back after a home still says
+        # "homing". Absent while it stands still.
+        if state == "moving":
+            fresh["activity"] = activity or note or "moving"
+        else:
+            fresh.pop("activity", None)
         save_cal(fresh)
         for k in ("current_position_mm", "position_state", "position_note"):
             if k in fresh: self.cal[k] = fresh[k]
+        if "activity" in fresh:
+            self.cal["activity"] = fresh["activity"]
+        else:
+            self.cal.pop("activity", None)
 
-    def _move(self, mm, direction, us, full=False):
+    def _move(self, mm, direction, us, full=False, flag=True):
         try:
-            return self.st.move(mm, direction, us, full=full)
+            if flag:
+                return self.st.move(mm, direction, us, full=full)
+            return self.st.move(mm, direction, us, full=full, flag=False)
         except MoveInterrupted as e:
             self.pos = None
             self._save(state="unknown", note=f"move interrupted {time.strftime('%Y-%m-%d %H:%M')}: {e}; will home")
@@ -383,7 +612,8 @@ class Flower:
         delta = mm - self.pos
         if abs(delta) < 0.05:
             return
-        self._save(state="moving")
+        climb_after_home = delta > 0 and getattr(self, "just_homed", False)
+        self._save(state="moving", activity="homing" if climb_after_home else None)
         if delta > 0:
             rec = self.cal["moves"].get("recovery", {})
             if getattr(self, "just_homed", False) and rec:
@@ -535,6 +765,127 @@ class Flower:
         log.info("nod x%d (%s then %s, %.0f mm) at %.1f mm", repeats, first, second, dip, self.pos)
         return True
 
+    # ------------------------------------------------------------ status motions
+    def _sm(self, key, default):
+        return self.cal.get("status_motions", {}).get(key, default)
+
+    def _gesture(self, name, moves):
+        """Play a list of (direction, mm, pause_s) and end where it started. The moving
+        flag is raised once for the whole gesture. Returns False if it cannot fit."""
+        if self.pos is None:
+            return False
+        lo, hi = self.cal["working_min_mm"], self.cal["working_max_mm"]
+        h = self.pos
+        for d, mm, _ in moves:                    # check the whole path stays in range first
+            h += mm if d == "up" else -mm
+            if not (lo - 0.01 <= h <= hi + 0.01):
+                return False
+        self._save(state="moving", note=name)
+        flagged = raise_moving_flag()
+        try:
+            if flagged and led_service_running():
+                time.sleep(LED_YIELD_S)          # once per gesture; skipped where no LED runs
+            for d, mm, pause in moves:
+                if d == "down":
+                    self._move(mm, "down", self.down_us, flag=False)
+                else:
+                    self._move(mm, "up", self.up_us, full=self.up_full, flag=False)
+                if pause:
+                    time.sleep(pause)
+        finally:
+            if flagged:
+                lower_moving_flag()
+        self._save()
+        return True
+
+    def nod_up(self):
+        """Status nod (state 1): up nod_mm, pause, back down. At the top it dips instead."""
+        mm, pause = float(self._sm("nod_mm", 6.0)), float(self._sm("nod_pause_s", 1.0))
+        return (self._gesture("status nod", [("up", mm, pause), ("down", mm, 0)])
+                or self._gesture("status nod", [("down", mm, pause), ("up", mm, 0)]))
+
+    def shiver(self):
+        """Sensor fault (state 5): +-shiver_mm, shiver_times times, around the height."""
+        mm, n = float(self._sm("shiver_mm", 0.8)), int(self._sm("shiver_times", 3))
+        up_first = [("up", mm, 0.1), ("down", mm, 0.1)] * n
+        down_first = [("down", mm, 0.1), ("up", mm, 0.1)] * n
+        ok = self._gesture("shiver", down_first) or self._gesture("shiver", up_first)
+        if ok:
+            log.info("shiver x%d (%.1f mm) at %.1f mm", n, mm, self.pos)
+        return ok
+
+    def bounce(self):
+        """Down bounce_mm and straight back up, once: "I'm back" (state 3's bounce).
+        Near the bottom it goes up first."""
+        mm = float(self._sm("bounce_mm", 6.0))
+        ok = (self._gesture("bounce", [("down", mm, 0), ("up", mm, 0)])
+              or self._gesture("bounce", [("up", mm, 0), ("down", mm, 0)]))
+        if ok:
+            log.info("bounce (%.1f mm) at %.1f mm", mm, self.pos)
+        return ok
+
+    def maybe_rollback_bounce(self, status):
+        """After the updater rolled an update back: one bounce at the first valid reading."""
+        try:
+            mtime = os.path.getmtime(ROLLBACK_FLAG)
+        except OSError:
+            return False
+        if status.get("status") != "ok" or self.cal.get("rollback_bounced_mtime") == mtime:
+            return False
+        if not self.bounce():
+            return False
+        log.info("status: the endnode rolled an update back (%s); bounced once", ROLLBACK_FLAG)
+        try:
+            os.remove(ROLLBACK_FLAG)
+        except OSError:
+            self.cal["rollback_bounced_mtime"] = mtime   # not ours to delete: never bounce for it again
+            try:
+                fresh = load_cal(); fresh["rollback_bounced_mtime"] = mtime; save_cal(fresh)
+            except (OSError, ValueError) as e:
+                log.warning("cannot record the rollback bounce (%s)", e)
+        return True
+
+    def status_mode(self):
+        """'off' (switch off: behaviour as before), 'setup' (state 1) or 'service'."""
+        if not status_motions_on(self.cal):
+            return "off"
+        return "service" if endnode_set_up() else "setup"
+
+    def setup_tick(self, now):
+        """State 1: wilted, readings ignored, an upward nod every 20 s, every 60 s after 30 min."""
+        if getattr(self, "_setup_since", None) is None:
+            self._setup_since, self._last_status_nod = now, 0.0
+            log.info("status: waiting for setup (no AUTH_TOKEN in %s); wilted, nodding", ENDNODE_ENV)
+        self._led_clear()                         # the motions are the status here
+        wilted = float(self.cal["positions"]["wilted"])
+        if self.pos is None or abs(self.pos - wilted) >= 0.05:
+            self.goto(wilted)
+        slow = now - self._setup_since > float(self._sm("setup_slow_after_min", 30)) * 60
+        every = float(self._sm("setup_slow_nod_every_s", 60) if slow else self._sm("setup_nod_every_s", 20))
+        if now - self._last_status_nod >= every:
+            self.nod_up()
+            self._last_status_nod = time.time()   # count from the end, so a nod never runs back to back
+        return every
+
+    def fault_tick(self, status, now):
+        """State 5: without a valid reading for fault_after_s, hold and shiver every shiver_every_s."""
+        if status.get("status") == "ok":
+            if getattr(self, "_fault_since", None) is not None:
+                log.info("status: valid readings again, shiver stops")
+            self._fault_since = None
+            return
+        if getattr(self, "_fault_since", None) is None:
+            self._fault_since, self._last_shiver = now, 0.0
+            return
+        if now - self._fault_since < float(self._sm("fault_after_s", 120)):
+            return
+        if now - self._last_shiver >= float(self._sm("shiver_every_s", 60)):
+            if self._last_shiver == 0.0:
+                log.info("status: sensor fault for %d s (%s); holding at %s mm and shivering",
+                         now - self._fault_since, status.get("status"), self.pos)
+            self.shiver()
+            self._last_shiver = time.time()
+
     def maybe_nightly_home(self, status):
         """Once a night (nightly_home.at, local time, default 04:00) re-home and return,
         so an unexplained loss of position (2026-10-02: the carriage was found 25 mm
@@ -571,6 +922,9 @@ class Flower:
         hb = self.cal.get("heartbeat", {})
         if not hb.get("enabled", False) or status.get("status") != "ok" or status.get("moved"):
             return
+        if getattr(self, "_mode", "off") != "off":
+            # Status motions: a still flower is always a reading, so no nod in service.
+            return
         if hb.get("requires_fresh_reading", True) and status.get("age_min", 999) > self.cal["mapping"]["max_reading_age_min"]:
             return
         if not self._in_heartbeat_hours(hb):
@@ -584,8 +938,15 @@ class Flower:
     def run(self):
         poll = self.cal["mapping"]["poll_seconds"]
         self._demo_logged = False
+        self._mode = self.status_mode()
         try:
-            if self.cal.get("self_test", {}).get("on_cold_boot", True) and self._is_cold_boot():
+            cold = self.cal.get("self_test", {}).get("on_cold_boot", True) and self._is_cold_boot()
+            if cold and self._mode == "setup":
+                # State 1 on power-up: the home is the motor test; then wilted and nodding.
+                log.info("cold boot, not set up yet: home (motor test), then wilted")
+                self.cal["position_state"] = "unknown"
+                self.home()
+            elif cold:
                 self.self_test()
             elif self.cal.get("position_state") == "known" and isinstance(self.pos, (int, float)):
                 log.info("position known (%.1f mm), skipping homing", self.pos)
@@ -594,16 +955,45 @@ class Flower:
                 self.home()
         except MoveInterrupted:
             pass                                 # position unknown now; the first cycle homes
-        log.info("running; polling every %d s", poll)
+        log.info("running; polling every %d s; status motions %s", poll, self._mode)
+        next_poll = 0.0
         while True:
+            now = time.time()
+            mode = self.status_mode()
+            if mode != self._mode:
+                log.info("status motions: %s -> %s", self._mode, mode)
+                if self._mode == "setup":
+                    self._setup_since = None
+                    next_poll = 0.0               # set up now: go to the reading at once
+                self._fault_since = None
+                self._mode = mode
+            if mode == "setup":
+                try:
+                    every = self.setup_tick(now)
+                    self.maybe_nightly_home({"status": "setup"})
+                except MoveInterrupted:
+                    every = 10
+                time.sleep(max(1.0, min(every, 5.0)))
+                continue
+            if mode == "service" and now < next_poll:
+                try:
+                    self.fault_tick(getattr(self, "_last_status", {"status": "ok"}), now)
+                except MoveInterrupted:
+                    pass
+                time.sleep(max(1.0, min(5.0, next_poll - time.time())))
+                continue
             try:
                 s = self.step()
+                self._last_status = s
                 if s.get("moved") or s.get("status") != "ok":
                     log.info("%s", json.dumps(s))
                 if s.get("status") != "ok":          # refresh every poll: the LED drops requests older than 5 min
                     self._led(self.cal.get("self_test", {}).get("led_state_when_no_reading", "thinking"))
                 else:
                     self._led_clear()
+                if mode == "service":
+                    self.fault_tick(s, time.time())
+                    self.maybe_rollback_bounce(s)
                 self.maybe_nod(s)
                 self.maybe_nightly_home(s)
             except MoveInterrupted:
@@ -611,7 +1001,11 @@ class Flower:
             demo = demo_mode()
             if demo != self._demo_logged:
                 log.info("demo mode %s (%s)", "on" if demo else "off", DEMO_FLAG); self._demo_logged = demo
-            time.sleep(self.cal["mapping"].get("demo", {}).get("poll_seconds", poll) if demo else poll)
+            wait = self.cal["mapping"].get("demo", {}).get("poll_seconds", poll) if demo else poll
+            if mode == "off":
+                time.sleep(wait)
+            else:                                # wake every few seconds for the switch and the gestures
+                next_poll = time.time() + wait
 
 def main(argv):
     fl = Flower()
@@ -650,6 +1044,19 @@ def _dispatch(fl, argv):
         # out of the stop uses the slow recovery setting (a separate --goto would not).
     if "--nod" in argv:
         fl.nod(); return
+    if "--shiver" in argv:
+        fl.shiver(); return
+    if "--status-motions" in argv:
+        i = argv.index("--status-motions")
+        want = argv[i + 1] if i + 1 < len(argv) else None
+        if want in ("on", "off"):
+            cal = load_cal()
+            cal.setdefault("status_motions", {})["enabled"] = want == "on"
+            save_cal(cal)
+        quiet = [q for q in QUIET_FILES if os.path.exists(q)]
+        print(json.dumps({"enabled_in_calibration": load_cal().get("status_motions", {}).get("enabled", True),
+                          "quiet_file": quiet or None, "set_up": endnode_set_up(),
+                          "mode": fl.status_mode()}, indent=2)); return
     if "--self-test" in argv:
         fl.self_test(); return
     if "--goto" in argv:

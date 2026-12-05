@@ -1,0 +1,9 @@
+# Copy to /etc/systemd/system/schoolair-sound.service.d/settings.conf, edit, then:
+#   sudo systemctl daemon-reload && sudo systemctl restart schoolair-sound
+[Service]
+# 1 = act on commands (lights, flower moves); 0 = only log what it hears
+Environment=SOUND_ACTIONS=1
+# Shelly Gen2 switch to toggle on three same-pitch whistles: <ip>:<channel>,<channel>
+#Environment=SOUND_LIGHTS=<shelly ip>:0,1
+# Optional sound after a toggle, played by NR Horn: <url>|<speaker>|<nvr>|<volume>|<file>
+#Environment="SOUND_CLIP=http://<nr host>:1880|<speaker name>|<nvr>|20|<clip>.mp3"

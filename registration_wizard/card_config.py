@@ -12,8 +12,14 @@ The school portal's (schoolair.org/install) and the SchoolAir Installer's:
       "building": "Main Campus", "room": "Room 12",
       "wifi_name": "SchoolNet", "wifi_password": "...",
       "wifi_country": "ES", "hostname": "schoolair-26B18-40ed",
-      "environment": "indoor"
+      "environment": "indoor",
+      "mqtt_public": true
     }
+
+"mqtt_public" is the school's choice to share this unit's readings live on
+the public broker (real-time data); it goes to the server with the
+registration, which keeps it (switchable later in the admin page). Absent:
+the server's default, off.
 
 Any name starting with schoolair_config and ending .json is read: a browser
 saves a second download as "schoolair_config (1).json". The last three fields
@@ -66,7 +72,10 @@ NETWORK_WAIT_S = 120
 
 # SchoolAir's own pattern only (set_hostname.sh: schoolair-YYMDD-XXXX, the month
 # in hex): a unit stays recognisable in a network scan, so no other name is applied.
-_HOSTNAME = re.compile(r"^schoolair-[0-9]{2}[1-9A-C][0-9]{2}-[0-9a-f]{4}$")
+# schoolair-YYMDD-XXXX (cards before 2.3.41) or schoolair-<sticker ID> (lowercase
+# short_id, e.g. schoolair-6hccr). New cards leave the name out: the unit names
+# itself at first boot from its CPU serial.
+_HOSTNAME = re.compile(r"^schoolair-(?:[0-9]{2}[1-9A-C][0-9]{2}-[0-9a-f]{4}|[0-9a-hjkmnp-tv-z]{5})$")
 
 
 class Invalid(ValueError):
@@ -87,7 +96,7 @@ def _hostname(hn):
     if hn is None or hn == "":
         return None
     if not isinstance(hn, str) or not _HOSTNAME.match(hn):
-        raise Invalid("hostname must follow SchoolAir's pattern, schoolair-YYMDD-XXXX")
+        raise Invalid("hostname must follow SchoolAir's pattern, schoolair-<sticker ID> or schoolair-YYMDD-XXXX")
     return hn
 
 
@@ -115,6 +124,14 @@ def _environment(env, field: str):
     if env not in ("indoor", "outdoor"):
         raise Invalid(f"{field} must be indoor or outdoor")
     return env
+
+
+def _mqtt_public(value):
+    """The school's real-time data choice (the installer's checkbox): True,
+    False, or None when the card does not say (the server's default: off)."""
+    if value is None or isinstance(value, bool):
+        return value
+    raise Invalid("mqtt_public must be true or false")
 
 
 def validate(cfg) -> dict:
@@ -174,6 +191,9 @@ def validate_portal(cfg: dict) -> dict:
             "invite": key,
             "environment": _environment(cfg.get("environment"), "environment"),
         }
+        choice = _mqtt_public(cfg.get("mqtt_public"))
+        if choice is not None:
+            out["register"]["mqtt_public"] = choice
     return out
 
 
@@ -326,7 +346,8 @@ async def register(reg: dict) -> "tuple[bool, str]":
             continue
         ok, message = await backend.register_and_save(
             {"token": token, "nickname": reg["asset"], "site": reg["site"],
-             "environment": environment, "migrate": False},
+             "environment": environment, "migrate": False,
+             **({"mqtt_public": reg["mqtt_public"]} if "mqtt_public" in reg else {})},
             None, current_wifi or None, via="card")
         if ok:
             return True, ""

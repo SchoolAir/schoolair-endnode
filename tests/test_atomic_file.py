@@ -72,7 +72,7 @@ def test_fsyncs_the_data_before_renaming(tmp_path):
 
 @pytest.mark.parametrize("path", [
     "jobs/ingest.py", "registration_wizard/wizard.py", "device_identity.py",
-    "setup.py", "migrate_token.py",
+    "migrate_token.py",
 ])
 def test_no_in_place_writes_of_persistent_files(path):
     """Guard: persistent files go through write_atomic. What's left in these

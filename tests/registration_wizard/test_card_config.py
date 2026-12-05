@@ -132,6 +132,17 @@ def test_validate_portal_form_as_the_portal_writes_it():
     assert cfg["register"]["site"] == "" and cfg["register"]["asset"] == "Lab"
 
 
+@pytest.mark.parametrize("choice", [True, False])
+def test_validate_portal_form_carries_the_real_time_data_choice(choice):
+    assert cc.validate({**PORTAL, "mqtt_public": choice})["register"]["mqtt_public"] is choice
+    assert "mqtt_public" not in cc.validate(PORTAL)["register"]       # not said: the server's default (off)
+
+
+def test_validate_portal_form_rejects_a_fuzzy_real_time_data_choice():
+    with pytest.raises(cc.Invalid, match="mqtt_public"):
+        cc.validate({**PORTAL, "mqtt_public": "yes"})
+
+
 def test_validate_portal_form_wifi_only():
     cfg = cc.validate({"wifi_name": "SchoolNet", "wifi_password": PSK})
     assert cfg["register"] is None and len(cfg["networks"]) == 1
@@ -287,6 +298,12 @@ async def test_registers_with_the_next_unused_registration(unit):
                    "environment": "indoor", "migrate": False}
     assert ssid is None and wifi == "SchoolNet"
     assert unit["register_and_save"].call_args.kwargs == {"via": "card"}
+
+
+@pytest.mark.parametrize("choice", [True, False])
+async def test_the_real_time_data_choice_goes_with_the_registration(unit, choice):
+    await cc.register({**REG, "mqtt_public": choice})
+    assert unit["register_and_save"].call_args.args[0]["mqtt_public"] is choice
 
 
 async def test_environment_from_the_card_wins(unit):
