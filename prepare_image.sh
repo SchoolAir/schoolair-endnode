@@ -217,6 +217,13 @@ sudo rm -f /etc/ssh/ssh_host_*
 sudo systemctl enable regenerate_ssh_host_keys.service 2>/dev/null || true
 ok "Keys removed — regenerate_ssh_host_keys.service re-enabled for next boot"
 
+# ── 9b. The setup page's TLS key ──────────────────────────────────────────────
+# schoolair_setup.sh (step 6) makes a self-signed key per unit for the setup
+# page and nginx :443. On a public image every clone would share it, and anyone
+# could read it from the download. first_boot.sh makes a fresh one on each clone.
+rm -f "${SCHOOLAIR_DIR}/registration_wizard/key.pem" "${SCHOOLAIR_DIR}/registration_wizard/cert.pem"
+ok "Setup page TLS key removed — first_boot.sh makes a new one on each clone"
+
 # ── 9a. No way in over SSH on a public image (Martin 2026-12-03, option b) ────
 # The image is published: no key may let anyone in, no password hash may be
 # cracked offline, and sshd must not ask for passwords if it is ever turned on.

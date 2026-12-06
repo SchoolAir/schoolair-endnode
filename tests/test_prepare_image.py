@@ -82,3 +82,8 @@ def test_clones_start_without_this_units_update_history():
     for path in ("/var/lib/schoolair/update-due.json", "/var/lib/schoolair/update-pending.json",
                  "/var/lib/schoolair/dev-update-rolled-back", "/etc/schoolair-timezone"):
         assert path in SCRIPT, path
+
+
+def test_the_setup_page_tls_key_never_ships():
+    """Every clone of a public image would share one private key (2.3.45)."""
+    assert removed("registration_wizard/key.pem") and removed("registration_wizard/cert.pem")
