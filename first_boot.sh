@@ -14,6 +14,26 @@ if ! ls /etc/ssh/ssh_host_*_key &>/dev/null 2>&1; then
     echo "[schoolair-first-boot] SSH host keys generated"
 fi
 
+# The setup page's self-signed TLS key (wizard HTTPS and nginx :443) is per unit:
+# prepare_image.sh removes it so a public image never ships one shared key.
+# Make it again if missing — the same command as schoolair_setup.sh step 6.
+# Before the hostname check: it must also happen on a unit that is not a fresh clone.
+WIZARD_DIR="${SCHOOLAIR_WIZARD_DIR:-/home/admin/schoolair/registration_wizard}"
+if [ -d "$WIZARD_DIR" ] && { [ ! -f "${WIZARD_DIR}/cert.pem" ] || [ ! -f "${WIZARD_DIR}/key.pem" ]; }; then
+    echo "[schoolair-first-boot] Setup page TLS key missing — generating…"
+    if openssl req -x509 -newkey rsa:2048 \
+            -keyout "${WIZARD_DIR}/key.pem" -out "${WIZARD_DIR}/cert.pem" \
+            -days 3650 -nodes -subj "/CN=schoolair-setup" 2>/dev/null; then
+        chmod 640 "${WIZARD_DIR}/key.pem"
+        chown "${SCHOOLAIR_ADMIN_USER:-admin}:${SCHOOLAIR_ADMIN_USER:-admin}" \
+            "${WIZARD_DIR}/cert.pem" "${WIZARD_DIR}/key.pem" || true
+        echo "[schoolair-first-boot] Setup page TLS key generated (self-signed, 10 yr)"
+    else
+        rm -f "${WIZARD_DIR}/cert.pem" "${WIZARD_DIR}/key.pem"
+        echo "[schoolair-first-boot] openssl failed — setup page stays HTTP only"
+    fi
+fi
+
 # rpi-resize.service (grow + fstrim the root fs) is ConditionFirstBoot=yes and only
 # disables itself when it actually runs. If systemd did not consider this a first
 # boot (e.g. /etc/machine-id was already populated) it is skipped every boot —
