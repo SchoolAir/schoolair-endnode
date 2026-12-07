@@ -64,3 +64,28 @@ def test_idle_status_can_say_the_device_is_registered():
     payload = json.loads(ble_flow.status_payload("idle", "", registered=True, nickname="Room 12"))
     assert payload == {"code": "idle", "message": "", "registered": True, "nickname": "Room 12"}
     assert ble_flow.LED_STATES["locked"] == "error"
+
+
+# ── creds 2: {device_id, token, nickname?} from the install page ──────────────
+
+DEV = "0b7c4f0e-1d2a-4c3b-9e8f-123456789abc"
+
+
+def test_credentials_parse_with_or_without_a_room():
+    reg = ble_flow.parse_registration(json.dumps({"device_id": DEV.upper(), "token": " t ", "nickname": "Room 12"}).encode())
+    assert reg["device_id"] == DEV and reg["token"] == "t" and reg["nickname"] == "Room 12"
+    assert ble_flow.parse_registration(json.dumps({"device_id": DEV, "token": "t"}).encode())["nickname"] == ""
+
+
+@pytest.mark.parametrize("data,why", [
+    ({"device_id": "not-a-uuid", "token": "t"}, "Device id"),
+    ({"device_id": DEV}, "token is missing"),
+    ({"device_id": DEV, "token": "x" * 201}, "too long"),
+])
+def test_bad_credentials_are_refused(data, why):
+    with pytest.raises(ValueError, match=why):
+        ble_flow.parse_registration(json.dumps(data).encode())
+
+
+def test_the_creds_version_is_2():
+    assert ble_flow.CREDS_VERSION == 2

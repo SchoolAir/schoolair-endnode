@@ -51,6 +51,10 @@ def backend(monkeypatch, tmp_path):
         "_write_new_auth_token": MagicMock(),
         "_bind_identity":        MagicMock(),
         "_set":                  MagicMock(),
+        "register_with_credentials": AsyncMock(return_value=(True, "done", "")),
+        "check_in":              AsyncMock(return_value=200),
+        "stored_device_id":      MagicMock(return_value=""),
+        "stored_token":          MagicMock(return_value=""),
     }
     for name, mock in mocks.items():
         monkeypatch.setattr(b, name, mock)
@@ -179,7 +183,7 @@ def reconnect_prov(monkeypatch):
 async def test_registered_device_says_so_and_only_reconnects(backend, reconnect_prov):
     p = reconnect_prov
     assert _status(p) == {"code": "idle", "registered": True, "nickname": "Room 12",
-                          "sensor": None, "wifi": None,
+                          "sensor": None, "wifi": None, "creds": 2,
                           "message": 'Registered as "Room 12"; not connected to a network'}
     assert p.advertiser_name == "SchoolAir-" + ble_provision.device_identity.short_id() + " (registered)"
 
@@ -240,7 +244,7 @@ async def test_start_reports_the_sensor_and_the_current_network(backend, started
     backend["_ap_is_active"].return_value = False
     monkeypatch.setattr(ble_provision.backend, "_current_wifi", AsyncMock(return_value=("schoolair-Home", "Home")))
     await started.start()
-    assert _status(started) == {"code": "idle", "message": "", "registered": False, "sensor": "SEN65", "wifi": "Home"}
+    assert _status(started) == {"code": "idle", "message": "", "registered": False, "sensor": "SEN65", "wifi": "Home", "creds": 2}
 
 
 async def test_idle_status_carries_the_10_character_unit_id(prov, monkeypatch):
@@ -550,3 +554,88 @@ async def test_state_changes_readvertise_and_provisioned_stops(prov):
     prov.advertiser.state = improv.STATE_PROVISIONED
     await prov._readvertise()
     prov.advertiser.stop.assert_awaited_once()
+
+
+# ── creds 2: finished credentials from the install page ───────────────────────
+
+DEV = "0b7c4f0e-1d2a-4c3b-9e8f-123456789abc"
+CREDS = {"device_id": DEV, "token": "series-token", "nickname": "Room 12"}
+
+
+async def test_idle_status_says_it_takes_credentials(prov):
+    assert _status(prov)["creds"] == 2
+
+
+async def test_credentials_are_checked_in_then_saved(backend, prov):
+    prov._on_registration_write(json.dumps(CREDS).encode(), 0, "/org/bluez/hci0/dev_AA")
+    assert _status(prov)["code"] == "registration_received"
+    await prov._handle(improv.CMD_WIFI_SETTINGS, _wifi("SchoolNet"))
+
+    assert _status(prov)["code"] == "done"
+    reg = backend["register_with_credentials"].await_args.args[0]
+    assert reg["device_id"] == DEV and reg["token"] == "series-token" and reg["nickname"] == "Room 12"
+    assert backend["register_with_credentials"].await_args.args[1] == "SchoolNet"
+    backend["_validate_token"].assert_not_awaited()        # nothing of the old server
+    backend["_post_heartbeat"].assert_not_awaited()
+    backend["_delayed_shutdown"].assert_awaited_once()
+
+
+async def test_credentials_without_a_room_name_are_fine(backend, prov):
+    prov._on_registration_write(json.dumps({"device_id": DEV, "token": "t"}).encode(), 0, "")
+    assert _status(prov)["code"] == "registration_received"
+
+
+@pytest.mark.parametrize("code,error", [("registration_rejected", improv.ERROR_UNKNOWN),
+                                        ("no_internet", improv.ERROR_UNABLE_TO_CONNECT)])
+async def test_refused_or_unreachable_check_in_saves_nothing_and_restores_the_hotspot(backend, prov, code, error):
+    backend["register_with_credentials"].return_value = (False, code, "why")
+    prov._on_registration_write(json.dumps(CREDS).encode(), 0, "")
+    await prov._handle(improv.CMD_WIFI_SETTINGS, _wifi())
+
+    assert _status(prov) == {"code": code, "message": "why"}
+    assert prov.error_char._value == bytes([error])
+    backend["_revert_to_ap"].assert_awaited_once()
+    backend["_delayed_shutdown"].assert_not_awaited()
+
+
+async def test_credentials_over_the_current_network(backend, prov):
+    prov.wifi = "SchoolNet"
+    prov._on_registration_write(json.dumps({**CREDS, "current_wifi": True}).encode(), 0, "")
+    await prov.attempt
+    assert _status(prov)["code"] == "done"
+    assert backend["register_with_credentials"].await_args.args[1] is None
+
+
+async def test_reconnect_with_the_same_credentials_checks_in(backend, reconnect_prov):
+    backend["stored_device_id"].return_value = DEV
+    backend["stored_token"].return_value = "series-token"
+    reconnect_prov._on_registration_write(json.dumps(CREDS).encode(), 0, "")
+    await reconnect_prov._handle(improv.CMD_WIFI_SETTINGS, _wifi("NewNet"))
+
+    assert _status(reconnect_prov) == {"code": "done", "message": 'Back online on "NewNet"'}
+    backend["check_in"].assert_awaited_once_with(DEV, "series-token")
+    backend["_commit_wifi_profile"].assert_awaited_once_with("NewNet")
+    backend["_validate_token"].assert_not_awaited()
+
+
+@pytest.mark.parametrize("sent", [{**CREDS, "token": "guess"},
+                                  {**CREDS, "device_id": "11111111-2222-4333-8444-555555555555"},
+                                  {"token": "series-token"}])
+async def test_reconnect_with_other_credentials_is_refused(backend, reconnect_prov, sent):
+    backend["stored_device_id"].return_value = DEV
+    backend["stored_token"].return_value = "series-token"
+    reconnect_prov._on_registration_write(json.dumps(sent).encode(), 0, "")
+    await reconnect_prov._handle(improv.CMD_WIFI_SETTINGS, _wifi())
+
+    assert _status(reconnect_prov)["code"] == "registration_rejected"
+    backend["check_in"].assert_not_awaited()
+    backend["_commit_wifi_profile"].assert_not_awaited()
+
+
+async def test_reconnect_check_in_refused(backend, reconnect_prov):
+    backend["stored_device_id"].return_value = DEV
+    backend["stored_token"].return_value = "series-token"
+    backend["check_in"].return_value = 401
+    reconnect_prov._on_registration_write(json.dumps(CREDS).encode(), 0, "")
+    await reconnect_prov._handle(improv.CMD_WIFI_SETTINGS, _wifi())
+    assert _status(reconnect_prov)["code"] == "registration_rejected"

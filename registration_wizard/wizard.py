@@ -55,6 +55,7 @@ from config import (
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import device_identity  # noqa: E402
 from atomic_file import write_atomic  # noqa: E402
+import data_server  # noqa: E402
 
 TEMP_PROFILE = "school-air-temp"
 # Held (as a plain marker file, tmpfs so it can never survive a reboot stale)
@@ -1066,6 +1067,7 @@ def _write_new_auth_token(token: str) -> None:
     """Write NEW_AUTH_TOKEN and NEW_SERVER_URL into pi-main's .env."""
     _write_env_key("NEW_AUTH_TOKEN", token)
     _write_env_key("NEW_SERVER_URL", NEW_SERVER_BASE_URL)
+    _remove_env_keys("DEVICE_ID")   # registered the old way now: no data-server series
 
 
 def _bind_identity() -> None:
@@ -1537,6 +1539,123 @@ async def register_and_save(reg: dict, ssid: "str | None", current_wifi: "str | 
     except FileNotFoundError:
         pass
     return True, ""
+
+
+# ── Finished credentials (creds 2) ────────────────────────────────────────────
+# The install page registers the flower in Supabase (register-unit) and hands it
+# {device_id, token}: nothing to register here. The flower checks in once to
+# prove them (and so the page's "Is it up?" sees it), then saves them.
+
+def _remove_env_keys(*keys: str) -> None:
+    try:
+        with open(PI_MAIN_ENV_PATH) as f:
+            content = f.read()
+    except FileNotFoundError:
+        return
+    kept = [line for line in content.splitlines()
+            if not any(line.startswith(f"{k}=") for k in keys)]
+    write_atomic(PI_MAIN_ENV_PATH, "\n".join(kept) + "\n")
+
+
+def _write_credentials(device_id: str, token: str) -> None:
+    """DEVICE_ID + AUTH_TOKEN in .env (AUTH_TOKEN set = registered, for every
+    service); the old server's own token goes. The file now holds a secret
+    that uploads readings: only its owner (admin, the telemetry service) reads it."""
+    _write_env_key("DEVICE_ID", device_id)
+    _write_env_key("AUTH_TOKEN", token)
+    _remove_env_keys("NEW_AUTH_TOKEN", "NEW_SERVER_URL")
+    os.chmod(PI_MAIN_ENV_PATH, 0o600)
+    _fix_owner(PI_MAIN_ENV_PATH)
+
+
+def _firmware_version() -> str:
+    try:
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "jobs", "ingest.py")
+        m = re.search(r'^VERSION\s*=\s*"([^"]+)"', open(path).read(), re.M)
+        return m.group(1) if m else ""
+    except OSError:
+        return ""
+
+
+def _channel() -> str:
+    try:
+        return open("/etc/schoolair-channel").read().strip() or "stable"
+    except OSError:
+        return "stable"
+
+
+async def check_in(device_id: str, token: str) -> int:
+    """One unit-check-in with these credentials: its HTTP status (0: no answer)."""
+    unit = device_identity.unit_id()
+    if not unit:
+        return 0
+    loop = asyncio.get_running_loop()
+    status, _ = await loop.run_in_executor(
+        None, lambda: data_server.check_in(device_id, token, unit, 0,
+                                           firmware=_firmware_version(), channel=_channel()))
+    print(f"[register] check-in for {device_id}: HTTP {status}")
+    return status
+
+
+REJECTED_MESSAGE = ("SchoolAir did not accept this flower's registration. "
+                    "Start again on the install page.")
+NO_CHECK_IN_MESSAGE = "Could not reach SchoolAir from this network. Check it has internet and try again."
+
+
+async def register_with_credentials(reg: dict, ssid: "str | None", current_wifi: "str | None",
+                                    via: str) -> "tuple[bool, str, str]":
+    """Check in with the page's {device_id, token}, then save them as a
+    registration. Returns (ok, status code, message): "registration_rejected"
+    when Supabase refuses them (401), "no_internet" when it can't be reached;
+    nothing is saved on either."""
+    status = await check_in(reg["device_id"], reg["token"])
+    if status == 401:
+        return False, "registration_rejected", REJECTED_MESSAGE
+    if status != 200:
+        return False, "no_internet", NO_CHECK_IN_MESSAGE
+
+    if ssid is not None:
+        await _commit_wifi_profile(ssid)
+    write_status({
+        "device_id":     reg["device_id"],
+        "site":          "",
+        "asset_name":    reg.get("nickname") or "",
+        "environment":   reg.get("environment") or "indoor",
+        "ssid":          ssid or current_wifi,
+        "registered_at": datetime.now(timezone.utc).isoformat(),
+        "via":           via,
+    })
+    try:
+        _write_credentials(reg["device_id"], reg["token"])
+    except Exception as e:
+        print(f"[register] could not save the credentials: {e}")
+        return False, "registration_rejected", "The flower could not save its registration. Try again."
+    _bind_identity()
+    try:
+        os.remove(STAGING_FILE)
+    except FileNotFoundError:
+        pass
+    return True, "done", ""
+
+
+def stored_device_id() -> str:
+    try:
+        for line in open(PI_MAIN_ENV_PATH).read().splitlines():
+            if line.startswith("DEVICE_ID="):
+                return line[len("DEVICE_ID="):].strip()
+    except OSError:
+        pass
+    return ""
+
+
+def stored_token() -> str:
+    try:
+        for line in open(PI_MAIN_ENV_PATH).read().splitlines():
+            if line.startswith("AUTH_TOKEN="):
+                return line[len("AUTH_TOKEN="):].strip()
+    except OSError:
+        pass
+    return ""
 
 
 # ── State helper ──────────────────────────────────────────────────────────────

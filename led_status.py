@@ -191,8 +191,10 @@ def _is_registered() -> bool:
     try:
         with open(ENV_FILE) as f:
             for line in f:
-                if line.startswith("NEW_AUTH_TOKEN="):
-                    return bool(line.split("=", 1)[1].strip())
+                # NEW_AUTH_TOKEN: the old server; DEVICE_ID: the data server (creds 2)
+                if line.startswith("NEW_AUTH_TOKEN=") or line.startswith("DEVICE_ID="):
+                    if line.split("=", 1)[1].strip():
+                        return True
     except OSError:
         pass
     return False

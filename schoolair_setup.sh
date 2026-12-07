@@ -1175,7 +1175,7 @@ if [[ "$MODE" == "--update" ]]; then
         # confirm its update (every image flower until registration ships).
         # It is confirmed on the flower itself instead: services healthy and a
         # fresh sensor reading by the deadline (schoolair_rollback.sh --check).
-        if grep -qs '^NEW_AUTH_TOKEN=..*' "${SCHOOLAIR_DIR}/.env"; then _CONFIRM_BY=upload; else _CONFIRM_BY=local; fi
+        if grep -qsE '^(NEW_AUTH_TOKEN|DEVICE_ID)=..*' "${SCHOOLAIR_DIR}/.env"; then _CONFIRM_BY=upload; else _CONFIRM_BY=local; fi
         python3 -c "
 import json, time
 json.dump(

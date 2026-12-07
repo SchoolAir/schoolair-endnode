@@ -47,6 +47,7 @@ the phone pair ("Just Works", LE Secure Connections).
 """
 
 import asyncio
+import hmac
 import json
 import os
 import re
@@ -64,6 +65,7 @@ import ble_flow
 import improv
 import wizard as backend  # the wizard's Wi-Fi, token and registration helpers
 import device_identity    # importable once wizard has set up sys.path
+import data_server
 import hardware_record
 
 BLUEZ        = "org.bluez"
@@ -338,7 +340,8 @@ class Provisioner:
         self._idle_status()
 
     def _idle_status(self) -> None:
-        about = {"sensor": self.sensor, "wifi": self.wifi}
+        # creds 2: takes {device_id, token} from the install page (data_server.py)
+        about = {"sensor": self.sensor, "wifi": self.wifi, "creds": ble_flow.CREDS_VERSION}
         if UNIT_ID:
             about["unit"] = UNIT_ID      # the install page saves it (flower_stock.unit_code)
         if self.registered_as is None:
@@ -535,6 +538,12 @@ class Provisioner:
             return False
 
         self._status("registering", "Registering with SchoolAir…")
+        if reg.get("device_id"):
+            ok, code, message = await backend.register_with_credentials(reg, ssid, self.wifi, via="ble")
+            if not ok:
+                error = improv.ERROR_UNABLE_TO_CONNECT if code == "no_internet" else improv.ERROR_UNKNOWN
+                return self._fail(code, message, error)
+            return True
         valid, vmsg = await backend._validate_token(reg["token"])
         if not valid:
             return self._fail("registration_rejected", backend._friendly_error(vmsg), improv.ERROR_UNKNOWN)
@@ -546,6 +555,21 @@ class Provisioner:
         if not await self._join(ssid, password):
             return False
         self._status("registering", "Checking the registration token…")
+        held = backend.stored_device_id()
+        if held or reg.get("device_id"):
+            # Registered with a device id + token: the page sends the same pair,
+            # then one check-in proves they still hold.
+            if not (reg.get("device_id") == held
+                    and hmac.compare_digest(reg["token"].encode(), backend.stored_token().encode())):
+                return self._fail("registration_rejected", "These details are not this flower's registration",
+                                  improv.ERROR_UNKNOWN)
+            status = await backend.check_in(held, reg["token"])
+            if status == 401:
+                return self._fail("registration_rejected", backend.REJECTED_MESSAGE, improv.ERROR_UNKNOWN)
+            if status != 200:
+                return self._fail("no_internet", backend.NO_CHECK_IN_MESSAGE, improv.ERROR_UNABLE_TO_CONNECT)
+            await backend._commit_wifi_profile(ssid)
+            return True
         valid, vmsg = await backend._validate_token(reg["token"])
         if not valid:
             return self._fail("registration_rejected", backend._friendly_error(vmsg), improv.ERROR_UNKNOWN)
@@ -672,6 +696,9 @@ class Provisioner:
             await self._check_connections()
 
     async def _internet_ok(self) -> bool:
+        """SchoolAir is reachable: the data server (creds 2), or the old server."""
+        if await asyncio.get_running_loop().run_in_executor(None, data_server.reachable, INTERNET_CHECK_TIMEOUT):
+            return True
         url = f"{backend.NEW_SERVER_BASE_URL.rstrip('/')}/health"
 
         def _get():

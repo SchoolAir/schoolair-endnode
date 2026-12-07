@@ -494,5 +494,6 @@ def test_unregistered_flower_with_a_crashing_service_rolls_back_at_once(sandbox)
 
 def test_setup_chooses_local_confirmation_only_without_an_upload_token():
     setup = (Path(__file__).resolve().parent.parent / "schoolair_setup.sh").read_text()
-    assert "if grep -qs '^NEW_AUTH_TOKEN=..*' \"${SCHOOLAIR_DIR}/.env\"; then _CONFIRM_BY=upload; else _CONFIRM_BY=local; fi" in setup
+    # Uploading flowers: the old server's token, or a data-server device id (creds 2).
+    assert "if grep -qsE '^(NEW_AUTH_TOKEN|DEVICE_ID)=..*' \"${SCHOOLAIR_DIR}/.env\"; then _CONFIRM_BY=upload; else _CONFIRM_BY=local; fi" in setup
     assert "'confirm': '${_CONFIRM_BY}'" in setup and "'armed_at': time.time()" in setup

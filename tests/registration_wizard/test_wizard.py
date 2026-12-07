@@ -510,3 +510,57 @@ async def test_setup_client_profile_through_a_real_shell(monkeypatch, tmp_path):
 
     assert not pwned.exists()
     assert password in args_file.read_text().splitlines()
+
+
+# ── creds 2: register with the install page's device id + token ───────────────
+
+DEV = "0b7c4f0e-1d2a-4c3b-9e8f-123456789abc"
+CREDS = {"device_id": DEV, "token": "series-token", "nickname": "Room 12", "environment": "indoor"}
+
+
+@pytest.fixture
+def creds_env(tmp_path, monkeypatch):
+    env = tmp_path / ".env"
+    env.write_text("AUTH_TOKEN=\nNEW_AUTH_TOKEN=old\nNEW_SERVER_URL=https://dashboard.schoolair.org\nPORT=8080\n")
+    env.chmod(0o644)
+    monkeypatch.setattr(wizard, "PI_MAIN_ENV_PATH", str(env))
+    monkeypatch.setattr(wizard, "STAGING_FILE", str(tmp_path / "staging.json"))
+    monkeypatch.setattr(wizard, "write_status", MagicMock())
+    monkeypatch.setattr(wizard, "_bind_identity", MagicMock())
+    monkeypatch.setattr(wizard, "_commit_wifi_profile", AsyncMock())
+    monkeypatch.setattr(wizard.device_identity, "unit_id", lambda: "26A14ABCDE")
+    return env
+
+
+async def test_credentials_are_saved_after_a_good_check_in(creds_env, monkeypatch):
+    calls = []
+    monkeypatch.setattr(wizard.data_server, "check_in", lambda *a, **k: calls.append((a, k)) or (200, {"config_version": 1}))
+    ok, code, _ = await wizard.register_with_credentials(CREDS, "SchoolNet", None, via="ble")
+    assert ok and code == "done"
+    assert calls[0][0][:3] == (DEV, "series-token", "26A14ABCDE")
+    env = creds_env.read_text()
+    assert f"DEVICE_ID={DEV}" in env and "AUTH_TOKEN=series-token" in env and "PORT=8080" in env
+    assert "NEW_AUTH_TOKEN" not in env and "NEW_SERVER_URL" not in env
+    assert oct(creds_env.stat().st_mode & 0o777) == "0o600"
+    status = wizard.write_status.call_args.args[0]
+    assert status["asset_name"] == "Room 12" and status["device_id"] == DEV and "token" not in status
+    wizard._commit_wifi_profile.assert_awaited_once_with("SchoolNet")
+    wizard._bind_identity.assert_called_once()
+    assert wizard._has_token() and wizard.stored_device_id() == DEV and wizard.stored_token() == "series-token"
+
+
+@pytest.mark.parametrize("status,code", [(401, "registration_rejected"), (0, "no_internet"), (503, "no_internet")])
+async def test_nothing_is_saved_when_the_check_in_fails(creds_env, monkeypatch, status, code):
+    before = creds_env.read_text()
+    monkeypatch.setattr(wizard.data_server, "check_in", lambda *a, **k: (status, None))
+    ok, got, message = await wizard.register_with_credentials(CREDS, "SchoolNet", None, via="ble")
+    assert not ok and got == code and message
+    assert creds_env.read_text() == before
+    wizard.write_status.assert_not_called()
+    wizard._commit_wifi_profile.assert_not_awaited()
+
+
+def test_an_old_style_registration_drops_the_device_id(creds_env):
+    creds_env.write_text(f"DEVICE_ID={DEV}\nAUTH_TOKEN=x\n")
+    wizard._write_new_auth_token("device-secret")
+    assert "DEVICE_ID" not in creds_env.read_text()

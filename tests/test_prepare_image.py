@@ -87,3 +87,9 @@ def test_clones_start_without_this_units_update_history():
 def test_the_setup_page_tls_key_never_ships():
     """Every clone of a public image would share one private key (2.3.45)."""
     assert removed("registration_wizard/key.pem") and removed("registration_wizard/cert.pem")
+
+
+def test_the_data_server_registration_never_ships():
+    """creds 2: the device id in .env and the applied config version."""
+    assert "-e '/^DEVICE_ID=/d'" in SCRIPT
+    assert removed(".config/schoolair/check-in.json")
