@@ -44,6 +44,7 @@ import db.queue as queue
 import device_identity
 import hardware_record
 import mqtt_server_config
+import data_server
 from atomic_file import write_atomic
 import jobs.aggregate as aggregate
 from jobs.incident import IncidentDetector, load_config as load_incident_config
@@ -115,7 +116,7 @@ def _confirm_update_if_pending() -> None:
     except OSError as e:
         print(f"[OTA] Warning: could not clear pending-update marker: {e}")
 
-VERSION = "2.3.45"
+VERSION = "2.3.46"
 
 
 def _version_tuple(v: str) -> tuple[int, ...]:
@@ -129,6 +130,22 @@ def _version_is_older_than(min_version: str) -> bool:
         return False
 
 _PRIMARY_SERVER_URL   = os.getenv("NEW_SERVER_URL", "").rstrip("/")
+
+
+def _device_id() -> str:
+    """The data-server series this flower uploads to (creds 2, data_server.py);
+    "" for a flower registered the old way (NEW_AUTH_TOKEN, Oded's server)."""
+    d = os.getenv("DEVICE_ID", "").strip()
+    return d if data_server.valid_device_id(d) else ""
+
+
+def _data_mode() -> bool:
+    return bool(_device_id() and os.getenv("AUTH_TOKEN", "").strip())
+
+
+def _upload_token() -> str:
+    return os.getenv("AUTH_TOKEN" if _data_mode() else "NEW_AUTH_TOKEN", "").strip()
+
 _PRIMARY_INGEST_URL   = os.getenv("NEW_INGEST_URL", f"{_PRIMARY_SERVER_URL}/aqc/v1/ingest") if _PRIMARY_SERVER_URL else ""
 
 # Upload intervals: one reading goes to the server per interval (not
@@ -413,6 +430,8 @@ async def _try_post(
     global _hw_sent
     if _identity_locked:
         return None
+    if _data_mode():
+        return await _post_data_server(readings, timeout)
     body: dict = {"readings": readings, "backlog_readings": backlog_count}
     if backlog_count > 0 and bpr is not None:
         body["bytes_per_reading"] = bpr
@@ -458,6 +477,130 @@ async def _try_post(
         return None
 
 
+STATUS_FILE = os.getenv("SCHOOLAIR_STATUS_FILE", "/home/admin/.config/schoolair/status.json")
+
+
+def _setup_name() -> str:
+    """The room name the install page gave (status.json asset_name)."""
+    try:
+        return str(json.loads(Path(STATUS_FILE).read_text()).get("asset_name") or "")
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
+def _uptime_s() -> "float | None":
+    try:
+        return float(Path("/proc/uptime").read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+async def _post_data_server(readings: list[dict], timeout: float) -> dict | None:
+    """POST readings to data.schoolair.org (data-contract.md §3). Returns only
+    the backlog pacing of its reply (credit_bytes, recommended_delay_seconds):
+    nothing else in it is an instruction for a Pi flower — its firmware
+    announcement especially is ignored (updates come from GitHub)."""
+    body = data_server.upload_body(readings, VERSION, _uptime_s(), _setup_name())
+    try:
+        async with httpx.AsyncClient(timeout=max(timeout, 10.0)) as client:
+            res = await client.post(
+                data_server.measurement_url(_device_id()),
+                headers={"Authorization": f"Bearer {_upload_token()}",
+                         "Content-Type": "application/json",
+                         "X-Schoolair-Version": VERSION},
+                json=body,
+            )
+        if res.status_code in (401, 403):
+            print(f"Upload refused by the data server (HTTP {res.status_code}): token or device id not accepted.")
+            return None
+        if res.status_code == 429:
+            print(f"Upload held by the data server (429, retry after {res.headers.get('Retry-After', '?')} s)")
+            return None
+        if not res.is_success:
+            print(f"Upload failed: data server returned {res.status_code}")
+            return None
+        try:
+            reply = res.json()
+        except ValueError:
+            reply = {}
+        if not isinstance(reply, dict):
+            reply = {}
+        if reply.get("rejected"):
+            print(f"[upload] data server set aside: {json.dumps(reply.get('rejected'))[:300]}")
+        if reply.get("out_of_range"):
+            print(f"[upload] values out of range: {json.dumps(reply.get('out_of_range'))[:300]}")
+        return {k: reply[k] for k in ("credit_bytes", "recommended_delay_seconds") if k in reply}
+    except (httpx.ConnectError, httpx.TimeoutException):
+        return None
+    except Exception as e:
+        print(f"Upload error: {e}")
+        return None
+
+
+# ── Check-in (creds 2) ────────────────────────────────────────────────────────
+
+# The config_version this flower last applied, kept across restarts and updates:
+# a config is applied once, so a staff "update now" in it never loops.
+CHECK_IN_STATE_FILE = os.getenv("SCHOOLAIR_CHECK_IN_STATE", "/home/admin/.config/schoolair/check-in.json")
+
+
+def _load_config_version() -> int:
+    try:
+        d = json.loads(Path(CHECK_IN_STATE_FILE).read_text())
+        if d.get("device_id") == _device_id() and isinstance(d.get("config_version"), int):
+            return d["config_version"]
+    except (OSError, ValueError, AttributeError):
+        pass
+    return 0                  # none yet: the check-in sends the whole config
+
+
+def _save_config_version(version: int) -> None:
+    try:
+        Path(CHECK_IN_STATE_FILE).parent.mkdir(parents=True, exist_ok=True)
+        write_atomic(CHECK_IN_STATE_FILE, json.dumps({"device_id": _device_id(), "config_version": version}))
+    except OSError as e:
+        print(f"[check-in] could not save the config version: {e}")
+
+
+async def _check_in_once() -> int:
+    """One unit-check-in (data_server.py). A new config is applied whole, through
+    the same handlers the old server's replies used. Returns the HTTP status
+    (0: Supabase not reached)."""
+    if _identity_locked or not _data_mode():
+        return 0
+    unit = device_identity.unit_id()
+    if not unit:
+        print("[check-in] this Pi's unit code is unknown — cannot check in")
+        return 0
+    have = _load_config_version()
+    loop = asyncio.get_running_loop()
+    status, reply = await loop.run_in_executor(None, lambda: data_server.check_in(
+        _device_id(), _upload_token(), unit, have,
+        firmware=VERSION, channel=_channel(), hardware=_hardware()))
+    if status == 401:
+        print("[check-in] refused (401): this flower's registration is no longer accepted")
+        return status
+    if status != 200 or reply is None:
+        print(f"[check-in] failed (HTTP {status or 'no answer'}) — trying again later")
+        return status
+    version = reply.get("config_version")
+    if isinstance(version, int) and version != have and isinstance(reply.get("config"), dict):
+        print(f"[check-in] config {have} → {version}: applying")
+        _save_config_version(version)     # first: a restart mid-apply never repeats it
+        await _handle_response(data_server.directives(reply["config"]), trusted=True)
+    return status
+
+
+async def _check_in_loop() -> None:
+    """Every CHECK_IN_EVERY_S after the first (ingest_loop's ping did that)."""
+    while True:
+        await asyncio.sleep(data_server.CHECK_IN_EVERY_S)
+        try:
+            await _check_in_once()
+        except Exception as e:
+            print(f"[check-in] error: {e}")
+
+
 def _maybe_trigger_update_from_error(res: "httpx.Response") -> None:
     """A rejected/error response can't go through _handle_response (the caller
     treats it as a failed post and must not touch schedule/wifi_push
@@ -485,6 +628,13 @@ async def _startup_connectivity_ping() -> bool:
     or after an OTA update) starts draining it right away instead of
     waiting for its first live reading to trigger a drain, which can itself
     be minutes away outside the active window."""
+    if _data_mode():
+        # The check-in is this flower's sign of life (and its instructions).
+        if await _check_in_once() == 200:
+            _set_led_ok()
+            print("[startup] checked in with SchoolAir")
+            return True
+        return False
     token = os.getenv("NEW_AUTH_TOKEN", "").strip()
     if _identity_locked or not token or not _PRIMARY_SERVER_URL:
         return False
@@ -603,14 +753,14 @@ async def _run_redetect(request: str) -> None:
 
 # ── Bluetooth on request ──────────────────────────────────────────────────────
 
-def _maybe_open_bluetooth(response: dict) -> None:
+def _maybe_open_bluetooth(response: dict, trusted: bool = False) -> None:
     """The server asks to open Bluetooth registration with {"bluetooth": {"id":
     "<id>", "minutes": N}} and keeps sending it until X-Schoolair-Bluetooth-Done
     carries that id. Each id is carried out once. Only the server can ask: this
     comes in the reply to our own upload, and is ignored unless that went over
     HTTPS (certificate checked), so nobody on the network can fake it."""
     request = response.get("bluetooth")
-    if not isinstance(request, dict) or not _PRIMARY_INGEST_URL.startswith("https://"):
+    if not isinstance(request, dict) or not (trusted or _PRIMARY_INGEST_URL.startswith("https://")):
         return
     rid, minutes = request.get("id"), request.get("minutes")
     if (not isinstance(rid, str) or not _REQUEST_ID_RE.match(rid) or rid == _bluetooth_done()
@@ -816,11 +966,15 @@ def _maybe_trigger_update(response: dict) -> None:
     asyncio.create_task(_trigger_update())
 
 
-async def _handle_response(response: dict) -> None:
-    """Process server directives from any successful ingest response."""
-    _maybe_trigger_update(response)
+async def _handle_response(response: dict, trusted: bool = False) -> None:
+    """Process server directives from any successful ingest response, or from a
+    check-in's config (trusted: it came over HTTPS from Supabase)."""
+    if trusted and response.get("update_now") is True:
+        asyncio.create_task(_trigger_update())     # staff's "update now", once per config
+    else:
+        _maybe_trigger_update(response)
     _maybe_redetect(response)
-    _maybe_open_bluetooth(response)
+    _maybe_open_bluetooth(response, trusted)
     try:
         # The school's real-time data choice and the unit's broker login;
         # schoolair-mqtt follows the file (mqtt_server_config.py).
@@ -1196,7 +1350,7 @@ async def _upload_loop() -> None:
             print("[upload] identity lockout — reading kept in SQLite, not sent")
             continue
 
-        token = os.getenv("NEW_AUTH_TOKEN", "").strip()
+        token = _upload_token()
         if not token:
             queue.enqueue(entry["data"], entry["recorded_at"])
             print(f"[upload] no token — reading stored in SQLite")
@@ -1327,6 +1481,8 @@ async def ingest_loop():
         await _enter_identity_lockout()
     else:
         asyncio.create_task(_connectivity_ping_loop())
+        if _data_mode():
+            asyncio.create_task(_check_in_loop())
     await asyncio.gather(
         _read_loop(active_sensors),
         _upload_loop(),

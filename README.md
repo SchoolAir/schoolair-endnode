@@ -436,6 +436,22 @@ row the device stops advertising and refuses writes for 5 minutes. Wi-Fi
 passwords are never logged, and the wizard shell-quotes the SSID and password
 it hands to `nmcli`.
 
+**Finished credentials (creds 2, from 2.3.46).** The first Status value says
+`"creds": 2`: the device takes `{"device_id", "token", "nickname"?}` in the
+Registration write. That is what schoolair.org/install sends after it has
+registered the flower for the school in Supabase (`register-unit`), so the
+flower registers nothing itself. Once on Wi-Fi it checks in with Supabase
+(`unit-check-in`) with those credentials, and only then saves them: `DEVICE_ID`
+and `AUTH_TOKEN` in `.env` (made 0600), the room name as `asset_name` in
+`status.json`. A refused check-in (401) reports `registration_rejected`; no
+answer reports `no_internet`; nothing is saved on either. From then on the
+flower uploads its readings to `https://data.schoolair.org/apiV0/measurements/<device_id>`
+and checks in at every start and every 15 minutes, applying a new config
+whole (schedule, update now, re-check, Bluetooth, MQTT). To reconnect such a
+flower to Wi-Fi the page sends the same pair. Code: `data_server.py`; the
+contract is in the schoolair repo, `docs/unit-check-in.md`. Flowers registered
+the old way (one-time key, `NEW_AUTH_TOKEN`) are unchanged.
+
 Protocol layer: `registration_wizard/improv.py`; SchoolAir payloads:
 `ble_flow.py`; BlueZ GATT server and flow: `ble_provision.py`.
 

@@ -59,6 +59,7 @@ elif [ -f "${SCHOOLAIR_DIR}/.env" ]; then
         -e 's/^AUTH_TOKEN=.*/AUTH_TOKEN=/' \
         -e '/^NEW_AUTH_TOKEN=/d' \
         -e '/^NEW_SERVER_URL=/d' \
+        -e '/^DEVICE_ID=/d' \
         -e '/^DEVICE_CPU_SERIAL=/d' \
         -e '/^DEVICE_MAC=/d' \
         "${SCHOOLAIR_DIR}/.env"
@@ -67,6 +68,7 @@ fi
 # Old-style wizard state (backwards-compatible with install_files-based deployments)
 rm -f "${ADMIN_HOME}/.device_token"
 rm -f "${ADMIN_HOME}/.config/schoolair/status.json"
+rm -f "${ADMIN_HOME}/.config/schoolair/check-in.json"
 rm -f "${ADMIN_HOME}/.config/schoolair/staging.json"
 rm -f "${ADMIN_HOME}/.config/schoolair/last_error.txt"
 ok "Device token and wizard state cleared"
