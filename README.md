@@ -353,6 +353,15 @@ through:
 After registration the wizard writes `AUTH_TOKEN` to `.env`, restarts
 `schoolair.service`, and exits. nginx activates to proxy port 80 → port 8080.
 
+**Filling the card.** A card written from a golden image grows its root to fill
+the card on its first boot: the initramfs grows the partition (`resize` in
+`cmdline.txt`, which `prepare_image.sh` puts back) and `rpi-resize.service` the
+filesystem. Cards from images up to image-20261207b missed the first half and
+stayed at ~3.4 GB; from 2.3.47 `grow_root.sh` (every boot, and on each update)
+grows the partition and filesystem online when the card isn't filled. Log:
+`journalctl -u schoolair-grow-root`; the old partition table is kept in
+`/var/backups/schoolair-partitions-*.sfdisk`.
+
 ### From the card's setup file
 
 Every card holds the same image; one small file per unit on the boot partition

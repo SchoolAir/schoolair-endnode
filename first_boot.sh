@@ -45,6 +45,15 @@ if [ "$(systemctl show rpi-resize.service -p ConditionResult --value 2>/dev/null
     echo "[schoolair-first-boot] rpi-resize.service was skipped (not a first boot) — disabled so it stops triggering fstrim"
 fi
 
+# A card that doesn't fill itself (images up to image-20261207b lacked cmdline.txt's
+# " resize"): grow_root.sh grows the root partition and filesystem, online. In the
+# background — resize2fs can take a minute on a Pi Zero W. Nothing to do: it exits.
+GROW_ROOT="${SCHOOLAIR_GROW_ROOT:-/home/admin/grow_root.sh}"
+if [ -f "$GROW_ROOT" ]; then
+    systemd-run --no-block --collect --unit=schoolair-grow-root /bin/bash "$GROW_ROOT" &>/dev/null \
+        || echo "[schoolair-first-boot] could not start grow_root.sh"
+fi
+
 [[ "$(hostname)" == "schoolair-template" ]] || exit 0
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

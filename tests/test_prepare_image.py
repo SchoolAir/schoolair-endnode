@@ -93,3 +93,19 @@ def test_the_data_server_registration_never_ships():
     """creds 2: the device id in .env and the applied config version."""
     assert "-e '/^DEVICE_ID=/d'" in SCRIPT
     assert removed(".config/schoolair/check-in.json")
+
+
+def test_clones_grow_to_fill_their_card():
+    """The initramfs grows the root partition only with " resize" in cmdline.txt,
+    which the source card's own first boot removed (image-20261207b: 3.4 GB root)."""
+    assert "sudo systemctl enable rpi-resize.service" in SCRIPT
+    assert "CMDLINE=/boot/firmware/cmdline.txt" in SCRIPT
+    assert "grep -qE '(^| )resize( |$)' \"$CMDLINE\" || sudo sed -i '1 s/[[:space:]]*$/ resize/' \"$CMDLINE\"" in SCRIPT
+
+
+def test_the_source_units_bluetooth_pairings_never_ship():
+    assert "sudo find /var/lib/bluetooth -mindepth 1 -delete" in SCRIPT
+
+
+def test_macos_leftovers_leave_the_boot_partition():
+    assert "find /boot/firmware -maxdepth 1 -name '._*' -delete" in SCRIPT
