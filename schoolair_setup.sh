@@ -546,7 +546,7 @@ fi
 
 # ── 5. Device utility scripts ─────────────────────────────────────────────────
 step "5 / Device utility scripts  →  ${ADMIN_HOME}/"
-for _f in first_boot.sh set_hostname.sh version_check.py add_wifi.sh schoolair_rollback.sh; do
+for _f in first_boot.sh grow_root.sh set_hostname.sh version_check.py add_wifi.sh schoolair_rollback.sh; do
     if [ -f "${SCHOOLAIR_DIR}/${_f}" ]; then
         install_with_backup "${SCHOOLAIR_DIR}/${_f}" "${ADMIN_HOME}/${_f}"
         chmod +x "${ADMIN_HOME}/${_f}"
@@ -935,6 +935,14 @@ fi
 if [ "$(systemctl show rpi-resize.service -p ConditionResult --value 2>/dev/null)" = "no" ]; then
     systemctl disable rpi-resize.service 2>/dev/null || true
     ok "rpi-resize.service disabled (skipped every boot, was triggering fstrim)"
+fi
+# Cards written from images up to image-20261207b never grew to fill the card
+# (~3.4 GB root on a 16 GB card): grow_root.sh grows the partition and the
+# filesystem online, in the background. On a card that fills itself it does nothing.
+if [ -f "${ADMIN_HOME}/grow_root.sh" ]; then
+    systemd-run --no-block --collect --unit=schoolair-grow-root /bin/bash "${ADMIN_HOME}/grow_root.sh" &>/dev/null \
+        && ok "root partition check started (journalctl -u schoolair-grow-root)" \
+        || warn "could not start grow_root.sh"
 fi
 # e2scrub_reap/e2scrub_all only do anything for LVM-backed ext4 (Pi OS has none),
 # but e2scrub_reap keeps the SD card busy for ~20s right when networking starts.

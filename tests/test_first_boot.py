@@ -60,3 +60,24 @@ def test_two_clones_get_different_keys(tmp_path):
         assert run_first_boot(tmp_path, wiz).returncode == 0
         keys.append((wiz / "key.pem").read_text())
     assert keys[0] != keys[1]
+
+
+def test_every_boot_starts_the_card_grow_check(tmp_path):
+    """Cards from images up to image-20261207b never grew (grow_root.sh)."""
+    wiz = tmp_path / "registration_wizard"
+    wiz.mkdir()
+    (wiz / "key.pem").write_text("k")
+    (wiz / "cert.pem").write_text("c")
+    grow = tmp_path / "grow_root.sh"
+    grow.write_text("exit 0\n")
+    stubs = tmp_path / "bin"
+    stubs.mkdir()
+    (stubs / "systemd-run").write_text(f'#!/bin/sh\necho "$@" > {tmp_path}/ran\n')
+    (stubs / "systemd-run").chmod(0o755)
+    os.environ["SCHOOLAIR_GROW_ROOT"] = str(grow)
+    try:
+        assert run_first_boot(tmp_path, wiz).returncode == 0
+    finally:
+        del os.environ["SCHOOLAIR_GROW_ROOT"]
+    assert (tmp_path / "ran").read_text().split() == [
+        "--no-block", "--collect", "--unit=schoolair-grow-root", "/bin/bash", str(grow)]

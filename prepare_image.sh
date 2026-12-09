@@ -18,6 +18,7 @@ SCHOOLAIR_DIR="${ADMIN_HOME}/schoolair"
 BOLD='\033[1m'; GREEN='\033[0;32m'; NC='\033[0m'
 step() { echo; echo -e "${BOLD}▶ $*${NC}"; }
 ok()   { echo -e "  ${GREEN}✓${NC}  $*"; }
+warn() { echo -e "  ⚠  $*"; }
 
 echo -e "${BOLD}━━━ SchoolAir Golden Image Preparation ━━━${NC}"
 echo    "    User: ${ADMIN_USER}  |  Home: ${ADMIN_HOME}"
@@ -264,6 +265,29 @@ step "Resetting machine-id and re-enabling filesystem-grow for clones"
 sudo truncate -s 0 /etc/machine-id
 sudo systemctl enable rpi-resize.service 2>/dev/null || true
 ok "machine-id cleared, rpi-resize.service re-enabled — clones will grow to fill their card on first boot"
+# rpi-resize.service only grows the FILESYSTEM. On trixie the PARTITION is grown by
+# the initramfs (resize_early), and only when " resize" is in cmdline.txt — which
+# the first boot removes, so the source card no longer has it. Without it a clone's
+# filesystem has nothing to grow into (image-20261207b: 3.4 GB root on a 16 GB card).
+CMDLINE=/boot/firmware/cmdline.txt
+[ -f "$CMDLINE" ] || CMDLINE=/boot/cmdline.txt
+if [ -f "$CMDLINE" ]; then
+    grep -qE '(^| )resize( |$)' "$CMDLINE" || sudo sed -i '1 s/[[:space:]]*$/ resize/' "$CMDLINE"
+    ok "cmdline.txt has \" resize\" — clones grow their root partition on first boot"
+else
+    warn "no cmdline.txt found — clones may not grow to fill their card"
+fi
+
+# Bluetooth: bluetoothd keeps this adapter's name and the phones it was paired with
+# under /var/lib/bluetooth/<adapter address>. Not for a public image.
+step "Clearing Bluetooth pairings"
+sudo systemctl stop bluetooth 2>/dev/null || true
+sudo find /var/lib/bluetooth -mindepth 1 -delete 2>/dev/null || true
+ok "/var/lib/bluetooth emptied (adapter name, paired phones)"
+
+# macOS leaves ._* files on the boot partition when a Mac touches the card.
+sudo find /boot/firmware -maxdepth 1 -name '._*' -delete 2>/dev/null || true
+ok "macOS ._* files removed from the boot partition"
 
 # ── 10. Logs, journald, and shell history ─────────────────────────────────────
 step "Wiping logs and shell history"
