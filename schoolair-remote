@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# schoolair-remote — remote access for SchoolAir staff (Martin, 2026-12-10).
+#
+#   schoolair-remote status          prints joined | wanted | off | missing
+#   schoolair-remote join UNITCODE   joins with the one-off key read on stdin
+#   schoolair-remote off             leaves and stays off until "on"
+#   schoolair-remote on              allowed again; the next check-in joins
+#
+# Installed root-owned to /usr/local/bin; admin may run it with sudo (sudoers,
+# schoolair_setup.sh step 14). jobs/ingest.py calls it around each check-in:
+# it reports "status", and when Supabase answers with a key it runs "join".
+#
+# The flower dials out to our private Tailscale network, so staff can reach it
+# behind any school router. The key is never stored: Supabase mints a
+# single-use key that expires in minutes, only for a flower that asks
+# (unit-check-in). Once joined, SSH takes only the team's key
+# (deploy/remote_access_keys), never a password, and only from our private
+# network — not from the school's LAN.
+set -u
+
+TAILSCALE="${TAILSCALE:-tailscale}"
+SYSTEMCTL="${SYSTEMCTL:-systemctl}"
+SSHD="${SSHD:-/usr/sbin/sshd}"
+STATE_DIR="${STATE_DIR:-/var/lib/schoolair}"
+OFF_FILE="${STATE_DIR}/remote-off"
+# Staff testbeds keep key-only SSH from the LAN too, as a way back in (created by hand).
+KEEP_LAN_FILE="${STATE_DIR}/remote-keep-lan"
+SSHD_DROPIN="${SSHD_DROPIN:-/etc/ssh/sshd_config.d/01-schoolair-remote.conf}"
+ADMIN_USER="${ADMIN_USER:-admin}"
+AUTH_KEYS="${AUTH_KEYS:-/home/${ADMIN_USER}/.ssh/authorized_keys}"
+TEAM_KEYS="${TEAM_KEYS:-/home/${ADMIN_USER}/schoolair/deploy/remote_access_keys}"
+log() { echo "[schoolair-remote] $*"; }
+
+have_tailscale() { command -v "$TAILSCALE" >/dev/null 2>&1; }
+
+backend_state() {
+    "$TAILSCALE" status --json 2>/dev/null \
+        | python3 -c 'import json,sys; print(json.load(sys.stdin).get("BackendState",""))' 2>/dev/null
+}
+
+status() {
+    if [ -f "$OFF_FILE" ]; then echo off
+    elif ! have_tailscale; then echo missing
+    elif [ "$(backend_state)" = "Running" ]; then echo joined
+    else echo wanted
+    fi
+}
+
+# Only after joining: otherwise a flower could lose SSH with no way back in.
+lock_ssh() {
+    if [ -f "$TEAM_KEYS" ]; then
+        mkdir -p "$(dirname "$AUTH_KEYS")"
+        touch "$AUTH_KEYS"
+        # Add the team's keys; keys already there stay.
+        while IFS= read -r key; do
+            case "$key" in ssh-*) grep -qxF "$key" "$AUTH_KEYS" || echo "$key" >> "$AUTH_KEYS" ;; esac
+        done < "$TEAM_KEYS"
+        chmod 700 "$(dirname "$AUTH_KEYS")"; chmod 600 "$AUTH_KEYS"
+        chown -R "$ADMIN_USER:$ADMIN_USER" "$(dirname "$AUTH_KEYS")" 2>/dev/null || true
+    fi
+    local old=""
+    [ -f "$SSHD_DROPIN" ] && old="$(cat "$SSHD_DROPIN")"
+    mkdir -p "$(dirname "$SSHD_DROPIN")"
+    # 01-: sshd keeps the first value it reads (Imager/cloud-init files are 50-).
+    # 100.64.0.0/10 and fd7a:115c:a1e0::/48 are Tailscale's addresses.
+    local allow="AllowUsers ${ADMIN_USER}@100.64.0.0/10 ${ADMIN_USER}@fd7a:115c:a1e0::/48"
+    [ -f "$KEEP_LAN_FILE" ] && allow="# LAN kept open ($KEEP_LAN_FILE): team key only, from anywhere"
+    cat > "$SSHD_DROPIN" <<EOF
+# schoolair-remote: team key only, only over the private network.
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin no
+${allow}
+EOF
+    if ! "$SSHD" -t >/dev/null 2>&1; then
+        log "sshd rejected the new settings — put the old ones back"
+        if [ -n "$old" ]; then printf '%s\n' "$old" > "$SSHD_DROPIN"; else rm -f "$SSHD_DROPIN"; fi
+        return 1
+    fi
+    "$SYSTEMCTL" enable ssh >/dev/null 2>&1 || true
+    "$SYSTEMCTL" reload-or-restart ssh >/dev/null 2>&1 || "$SYSTEMCTL" start ssh >/dev/null 2>&1 || true
+    log "ssh: team key only, private network only"
+}
+
+join() {
+    local unit="${1:-}"
+    if ! [[ "$unit" =~ ^[0-9A-Za-z]{5,10}$ ]]; then log "bad unit code"; return 2; fi
+    if [ -f "$OFF_FILE" ]; then log "remote access is off"; return 3; fi
+    if ! have_tailscale; then log "tailscale is not installed"; return 4; fi
+    local key
+    IFS= read -r key || true
+    if ! [[ "$key" =~ ^tskey-auth-[A-Za-z0-9_-]{10,200}$ ]]; then log "no valid key on stdin"; return 2; fi
+    "$SYSTEMCTL" enable --now tailscaled >/dev/null 2>&1 || true
+    # The key goes through a root-only file, never on a command line (ps).
+    local tmp
+    tmp="$(mktemp)" || return 1
+    chmod 600 "$tmp"
+    printf '%s' "$key" > "$tmp"
+    local host
+    host="flower-$(echo "$unit" | tr '[:upper:]' '[:lower:]')"
+    "$TAILSCALE" up --auth-key="file:${tmp}" --hostname="$host" \
+        --accept-dns=false --accept-routes=false --timeout=90s
+    local rc=$?
+    rm -f "$tmp"
+    if [ "$rc" -ne 0 ]; then log "join failed (exit $rc)"; return 1; fi
+    log "joined as ${host}"
+    lock_ssh
+}
+
+case "${1:-}" in
+    status) status ;;
+    join)   join "${2:-}" ;;
+    off)
+        mkdir -p "$STATE_DIR" && touch "$OFF_FILE"
+        if have_tailscale; then "$TAILSCALE" logout >/dev/null 2>&1 || true; fi
+        "$SYSTEMCTL" disable --now tailscaled >/dev/null 2>&1 || true
+        log "remote access off" ;;
+    on)
+        rm -f "$OFF_FILE"
+        log "remote access allowed; the next check-in joins" ;;
+    *) echo "usage: schoolair-remote status | join UNITCODE (key on stdin) | off | on" >&2; exit 2 ;;
+esac

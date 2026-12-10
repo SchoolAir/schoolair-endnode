@@ -109,3 +109,11 @@ def test_the_source_units_bluetooth_pairings_never_ship():
 
 def test_macos_leftovers_leave_the_boot_partition():
     assert "find /boot/firmware -maxdepth 1 -name '._*' -delete" in SCRIPT
+
+
+def test_clones_carry_no_remote_access_identity():
+    """Each clone must join the team's network as itself (schoolair-remote)."""
+    assert removed("01-schoolair-remote.conf") and removed("/var/lib/schoolair/remote-off")
+    assert "tailscale logout" in SCRIPT and "rm -rf /var/lib/tailscale/*" in SCRIPT
+    # Cleared detached and before Wi-Fi goes: it may be the link this script runs over.
+    assert SCRIPT.index("schoolair-image-tailscale") < SCRIPT.index("Removing saved WiFi connections")

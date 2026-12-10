@@ -66,6 +66,8 @@ def test_directives_keep_the_old_reply_names():
     assert ds.directives({"schedule": {"active_start": "08:00", "active_end": "16:00"}}) == \
         {"schedule": {"active_start": "08:00", "active_end": "16:00"}}
     assert ds.directives(None) == {} and ds.directives({}) == {}
+    assert ds.directives({"remote_access": False}) == {"remote_access": False}
+    assert ds.directives({"remote_access": "no"}) == {}
 
 
 # ── check-in against a stand-in for Supabase ──────────────────────────────────
@@ -120,3 +122,10 @@ def test_check_in_refused(supabase):
 def test_check_in_unreachable(monkeypatch):
     monkeypatch.setattr(ds, "CHECK_IN_URL", "http://127.0.0.1:9/unit-check-in")
     assert ds.check_in(DEV, "t", "26A14ABCDE", timeout=2) == (0, None)
+
+
+def test_check_in_asks_for_remote_access_only_when_told(supabase):
+    ds.check_in(DEV, "tok", "26A14ABCDE", 2, remote="wanted")
+    ds.check_in(DEV, "tok", "26A14ABCDE", 2)
+    assert supabase.seen[0][2] == {"have": 2, "remote": "wanted"}
+    assert supabase.seen[1][2] == {"have": 2}
