@@ -132,3 +132,25 @@ def test_a_testbed_can_keep_key_only_ssh_from_the_lan(box):
     assert box.run("join", "26917ABCDE", stdin=KEY)[0] == 0
     dropin = box.read("SSHD_DROPIN")
     assert "PasswordAuthentication no" in dropin and "AllowUsers" not in dropin.replace("# LAN", "")
+
+
+def test_install_uses_the_shipped_key_and_signed_source(box, tmp_path):
+    apt = tmp_path / "bin" / "apt-get"
+    apt.write_text(f'#!/bin/bash\necho "apt-get $*" >> "{tmp_path}/log"\n')
+    apt.chmod(0o755)
+    (tmp_path / "tailscale-archive-keyring.gpg").write_bytes(b"KEY")
+    env = {"TAILSCALE": str(tmp_path / "nope"), "APT_GET": str(apt),
+           "APT_LIST": str(tmp_path / "ts.list"), "APT_KEYRING": str(tmp_path / "ts.gpg"),
+           "TEAM_KEYS": str(tmp_path / "remote_access_keys")}
+    rc, out = box.run("install", environ=env)
+    if not Path("/etc/os-release").exists():
+        assert rc == 1                                        # macOS: no OS release, nothing done
+        return
+    assert rc == 0, out
+    assert "pkgs.tailscale.com/stable/raspbian" in (tmp_path / "ts.list").read_text()
+    assert (tmp_path / "ts.gpg").read_bytes() == b"KEY"
+    assert any("install -y -qq tailscale" in l for l in box.log())
+
+
+def test_install_does_nothing_when_tailscale_is_there(box):
+    assert box.run("install") == (0, "[schoolair-remote] tailscale already installed")
