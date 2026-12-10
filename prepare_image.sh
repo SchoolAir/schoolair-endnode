@@ -247,6 +247,11 @@ ok "sshd: password logins off (/etc/ssh/sshd_config.d/00-schoolair.conf)"
 sudo rm -f /boot/firmware/ssh /boot/firmware/ssh.txt
 sudo systemctl disable ssh.service ssh.socket 2>/dev/null || true
 ok "ssh disabled from the next boot (this session stays open until shutdown)"
+# Remote access (schoolair-remote): each clone joins on its own at its first
+# check-in. The source's network identity is cleared at the very end (below),
+# since that may be the link this script runs over.
+sudo rm -f /etc/ssh/sshd_config.d/01-schoolair-remote.conf /var/lib/schoolair/remote-off
+ok "remote access: clones start unjoined"
 # Bench helpers' leftovers (registration-agent's one-shot set-up log).
 sudo rm -f /var/log/schoolair-bench.log
 
@@ -318,6 +323,17 @@ echo "       sudo dd if=/dev/sdX of=schoolair-golden-$(date +%Y%m%d).img bs=4M s
 echo "  4. Optionally shrink with pishrink:"
 echo "       pishrink.sh schoolair-golden-$(date +%Y%m%d).img"
 echo -e "${BOLD}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+
+# ── Next to last: leave the team's private network ────────────────────────────
+# Detached (systemd-run), so it finishes even when it cuts this SSH session.
+# Clones then carry no Tailscale identity of their own.
+if command -v tailscale >/dev/null 2>&1; then
+    step "Leaving the private network (Tailscale); the clones join on their own"
+    sudo systemd-run --collect --unit=schoolair-image-tailscale /bin/sh -c \
+        'tailscale logout; systemctl disable --now tailscaled; rm -rf /var/lib/tailscale/*' \
+        >/dev/null 2>&1 && ok "Tailscale identity cleared" || warn "could not clear Tailscale's identity"
+    sleep 5
+fi
 
 # ── Last step: drop WiFi client connections ───────────────────────────────────
 # Done last so SSH stays alive for the entire script. Losing the connection

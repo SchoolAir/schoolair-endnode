@@ -580,6 +580,11 @@ install_with_backup "${SCHOOLAIR_DIR}/schoolair-bluetooth" /usr/local/bin/school
 chmod 755 /usr/local/bin/schoolair-bluetooth
 chown root:root /usr/local/bin/schoolair-bluetooth
 ok "schoolair-bluetooth  →  /usr/local/bin/  (root-owned)"
+# Remote access for staff (see its header).
+install_with_backup "${SCHOOLAIR_DIR}/schoolair-remote" /usr/local/bin/schoolair-remote
+chmod 755 /usr/local/bin/schoolair-remote
+chown root:root /usr/local/bin/schoolair-remote
+ok "schoolair-remote  →  /usr/local/bin/  (root-owned)"
 
 # ── 6. Registration wizard TLS certificate ────────────────────────────────────
 step "6 / Registration wizard TLS certificate"
@@ -801,6 +806,8 @@ ${ADMIN_USER} ALL=(ALL) NOPASSWD: /usr/local/bin/schoolair-update
 ${ADMIN_USER} ALL=(ALL) NOPASSWD: /usr/local/bin/schoolair-redetect
 # Allow it to open Bluetooth registration when the server asks (fixed, root-owned script)
 ${ADMIN_USER} ALL=(ALL) NOPASSWD: /usr/local/bin/schoolair-bluetooth
+# Allow it to report and join remote access (fixed, root-owned script)
+${ADMIN_USER} ALL=(ALL) NOPASSWD: /usr/local/bin/schoolair-remote
 EOF
 chmod 440 "$SUDOERS_FILE"
 ok "sudoers: ${ADMIN_USER} may start schoolair-wizard / run schoolair-update without password"
@@ -1214,6 +1221,45 @@ json.dump(
 
     step "15d / OS security updates"
     _os_security_updates
+fi
+
+# ── 15e. Remote access (Tailscale) ────────────────────────────────────────────
+# Martin, 2026-12-10: every flower dials out to the team's private network so
+# staff can reach it behind any school router (schoolair-remote). Only the
+# program is installed here; the flower joins at its next check-in, with a
+# one-off key from Supabase. Never fatal: without it the flower works as before.
+step "15e / Remote access (Tailscale)"
+_install_tailscale() {
+    local codename list keyring
+    codename="$(. /etc/os-release 2>/dev/null; echo "${VERSION_CODENAME:-}")"
+    list=/etc/apt/sources.list.d/tailscale.list
+    keyring=/usr/share/keyrings/tailscale-archive-keyring.gpg
+    [ -n "$codename" ] || { warn "unknown OS release — Tailscale not installed"; return 0; }
+    # Tailscale's signing key ships with the firmware (fingerprint
+    # 2596A99EAAB33821893C0A79458CA832957F5868), not fetched at install time.
+    if ! install -m 644 "${SCHOOLAIR_DIR}/deploy/tailscale-archive-keyring.gpg" "$keyring" \
+       || ! echo "deb [signed-by=${keyring}] https://pkgs.tailscale.com/stable/raspbian ${codename} main" > "$list"; then
+        warn "could not add Tailscale's package source — remote access waits for the next update"
+        return 0
+    fi
+    export DEBIAN_FRONTEND=noninteractive
+    local lowprio="nice -n 19 ionice -c3"
+    # Refresh only Tailscale's list: quick, and other lists don't matter here.
+    if ! $lowprio apt-get -o DPkg::Lock::Timeout=300 update -qq \
+            -o Dir::Etc::sourcelist="$list" -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0; then
+        warn "Tailscale's package list could not be fetched — remote access waits for the next update"
+        return 0
+    fi
+    if $lowprio apt-get -o DPkg::Lock::Timeout=300 install -y -qq tailscale; then
+        ok "Tailscale installed ($(tailscale version 2>/dev/null | head -1))"
+    else
+        warn "Tailscale could not be installed — remote access waits for the next update"
+    fi
+}
+if command -v tailscale >/dev/null 2>&1; then
+    skip "Tailscale already installed ($(tailscale version 2>/dev/null | head -1))"
+else
+    _install_tailscale
 fi
 
 # ── 16. Verification ───────────────────────────────────────────────────────────

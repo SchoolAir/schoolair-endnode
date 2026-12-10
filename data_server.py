@@ -130,13 +130,19 @@ def check_in_headers(device_id: str, token: str, unit_code: str,
 
 def check_in(device_id: str, token: str, unit_code: str, have: int = 0,
              firmware: str = "", channel: str = "", hardware: str = "",
-             timeout: float = TIMEOUT_S) -> "tuple[int, dict | None]":
+             timeout: float = TIMEOUT_S, remote: str = "") -> "tuple[int, dict | None]":
     """POST unit-check-in. Returns (HTTP status, reply) — status 0 when Supabase
     could not be reached at all. 401: the token isn't this series' (or the series
-    isn't active, or it is registered to another flower)."""
+    isn't active, or it is registered to another flower).
+
+    remote: the flower's remote access (schoolair-remote status). "wanted" asks
+    for a one-off key, which comes back as reply["remote_key"]."""
+    body = {"have": int(have)}
+    if remote:
+        body["remote"] = remote
     req = urllib.request.Request(
         CHECK_IN_URL, method="POST",
-        data=json.dumps({"have": int(have)}).encode(),
+        data=json.dumps(body).encode(),
         headers=check_in_headers(device_id, token, unit_code, firmware, channel, hardware))
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -182,4 +188,6 @@ def directives(config: dict) -> dict:
     for key in ("redetect", "bluetooth", "mqtt"):
         if key in config:
             out[key] = config[key]
+    if isinstance(config.get("remote_access"), bool):     # staff's off-switch, per flower
+        out["remote_access"] = config["remote_access"]
     return out

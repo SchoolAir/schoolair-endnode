@@ -116,7 +116,7 @@ def _confirm_update_if_pending() -> None:
     except OSError as e:
         print(f"[OTA] Warning: could not clear pending-update marker: {e}")
 
-VERSION = "2.3.47"
+VERSION = "2.3.48"
 
 
 def _version_tuple(v: str) -> tuple[int, ...]:
@@ -573,22 +573,88 @@ async def _check_in_once() -> int:
         print("[check-in] this Pi's unit code is unknown — cannot check in")
         return 0
     have = _load_config_version()
+    remote = await _remote_status()
     loop = asyncio.get_running_loop()
     status, reply = await loop.run_in_executor(None, lambda: data_server.check_in(
         _device_id(), _upload_token(), unit, have,
-        firmware=VERSION, channel=_channel(), hardware=_hardware()))
+        firmware=VERSION, channel=_channel(), hardware=_hardware(), remote=remote))
     if status == 401:
         print("[check-in] refused (401): this flower's registration is no longer accepted")
         return status
     if status != 200 or reply is None:
         print(f"[check-in] failed (HTTP {status or 'no answer'}) — trying again later")
         return status
+    key = reply.get("remote_key")
+    if remote == "wanted" and isinstance(key, str) and key.startswith("tskey-auth-"):
+        asyncio.create_task(_remote_join(key, unit))
     version = reply.get("config_version")
     if isinstance(version, int) and version != have and isinstance(reply.get("config"), dict):
         print(f"[check-in] config {have} → {version}: applying")
         _save_config_version(version)     # first: a restart mid-apply never repeats it
         await _handle_response(data_server.directives(reply["config"]), trusted=True)
     return status
+
+
+# ── Remote access (schoolair-remote; Martin, 2026-12-10) ─────────────────────
+# Each check-in reports whether this flower is on the team's private network.
+# "wanted" (installed, not joined) gets a one-off key in the reply, and the
+# root-owned helper joins with it. The key is never written to disk by us.
+
+REMOTE_HELPER = os.getenv("SCHOOLAIR_REMOTE_HELPER", "/usr/local/bin/schoolair-remote")
+REMOTE_STATES = ("joined", "wanted", "off", "missing")
+REMOTE_SUDO = ["sudo", "-n"]          # tests run the helper without sudo
+_remote_busy = False
+
+
+async def _remote(*args: str, stdin: "bytes | None" = None, timeout: float = 30) -> "tuple[int, str]":
+    """Run the helper with sudo. (-1, "") when it isn't there or doesn't finish."""
+    if not os.path.exists(REMOTE_HELPER):
+        return -1, ""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *REMOTE_SUDO, REMOTE_HELPER, *args,
+            stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+    except OSError as e:
+        print(f"[remote] could not run the helper: {e}")
+        return -1, ""
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(stdin), timeout)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        print(f"[remote] {args[0]} did not finish in {timeout:.0f} s")
+        return -1, ""
+    return proc.returncode, out.decode(errors="replace").strip()
+
+
+async def _remote_status() -> str:
+    """joined | wanted | off | missing, or "" when unknown (not reported)."""
+    if _remote_busy:
+        return ""                      # a join is running: don't ask for another key
+    rc, out = await _remote("status")
+    return out if rc == 0 and out in REMOTE_STATES else ""
+
+
+async def _remote_join(key: str, unit: str) -> None:
+    global _remote_busy
+    if _remote_busy:
+        return
+    _remote_busy = True
+    try:
+        rc, out = await _remote("join", unit, stdin=(key + "\n").encode(), timeout=150)
+        if out:
+            print(out[-1000:])
+        print(f"[remote] join {'done' if rc == 0 else f'failed (exit {rc}) — the next check-in tries again'}")
+    finally:
+        _remote_busy = False
+
+
+async def _remote_switch(on: bool) -> None:
+    """Staff's per-flower off-switch, from the check-in config."""
+    rc, out = await _remote("on" if on else "off")
+    if out:
+        print(out[-500:])
 
 
 async def _check_in_loop() -> None:
@@ -975,6 +1041,8 @@ async def _handle_response(response: dict, trusted: bool = False) -> None:
         _maybe_trigger_update(response)
     _maybe_redetect(response)
     _maybe_open_bluetooth(response, trusted)
+    if trusted and isinstance(response.get("remote_access"), bool):
+        asyncio.create_task(_remote_switch(response["remote_access"]))
     try:
         # The school's real-time data choice and the unit's broker login;
         # schoolair-mqtt follows the file (mqtt_server_config.py).

@@ -509,6 +509,28 @@ that probe cycle is skipped so as not to interrupt an active wizard session.
 
 ---
 
+## Remote access
+
+Martin, 2026-12-10: every flower can be reached by SchoolAir staff wherever it is, so faults
+at a school can be fixed without a visit.
+
+- **How:** each update installs [Tailscale](https://tailscale.com) (setup step 15e, from
+  Tailscale's signed package source; its key ships in `deploy/`). The flower dials *out* to the
+  team's private network, so no school router or firewall needs changing.
+- **Joining:** each check-in reports `remote` (`schoolair-remote status`: joined, wanted, off,
+  missing). For "wanted", Supabase answers with a single-use key that expires in 10 minutes
+  (unit-check-in, docs/unit-check-in.md in the schoolair repo). The flower joins as
+  `flower-<unit code>` with the tag `tag:flower`. No key is ever stored on the card or in this
+  repo.
+- **SSH after joining:** only the team's keys (`deploy/remote_access_keys`), never a password,
+  and only from the private network (`100.64.0.0/10`), not from the school's LAN. Until a flower
+  has joined, its SSH stays as it was, so a failed join never locks anyone out.
+- **Off-switch:** per flower, staff set `remote_access: false` in its check-in config; it
+  leaves the network and stays off until set back to `true`. For all flowers, remove the
+  Tailscale secrets in Supabase (no new joins) and remove devices in the Tailscale console.
+- **Golden image:** `prepare_image.sh` clears the source's Tailscale identity last, so each
+  clone joins as itself.
+
 ## Local development
 
 ```bash

@@ -1,0 +1,3 @@
+# SSH public keys of the SchoolAir team. A flower on remote access accepts only these
+# (schoolair-remote). One per line; lines not starting with ssh- are ignored.
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOeaK6v84gab4u5/qtt16mttojp2yMrx6kEDxbAe2QnS schoolair-team

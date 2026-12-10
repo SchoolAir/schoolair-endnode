@@ -152,3 +152,92 @@ async def test_update_now_from_a_check_in_updates_at_once(monkeypatch):
     # From the old server, update_now alone (no min_version) still does nothing.
     await ingest._handle_response({"update_now": True})
     assert tasks == []
+
+
+# ── remote access (schoolair-remote) ──────────────────────────────────────────
+
+@pytest.fixture
+def helper(monkeypatch, tmp_path):
+    """A stand-in for /usr/local/bin/schoolair-remote: prints STATE, logs calls and stdin."""
+    log, state = tmp_path / "remote.log", tmp_path / "remote.state"
+    state.write_text("wanted")
+    script = tmp_path / "schoolair-remote"
+    script.write_text(f'#!/bin/bash\necho "$*" >> "{log}"\n'
+                      f'case "$1" in status) cat "{state}";; join) cat > "{tmp_path}/stdin"; echo joined;; '
+                      f'sleep) sleep 5;; esac\n')
+    script.chmod(0o755)
+    monkeypatch.setattr(ingest, "REMOTE_HELPER", str(script))
+    monkeypatch.setattr(ingest, "REMOTE_SUDO", [])
+    ingest._remote_busy = False
+    calls = lambda: log.read_text().splitlines() if log.exists() else []
+    return state, calls, tmp_path
+
+
+async def _drain():
+    import asyncio
+    for t in [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]:
+        await t
+
+
+async def test_check_in_reports_wanted_and_joins_with_the_key(creds, helper, monkeypatch):
+    state, calls, tmp = helper
+    sent = []
+    monkeypatch.setattr(ingest.data_server, "check_in", lambda *a, **k: sent.append(k) or
+                        (200, {"config_version": 0, "unchanged": True, "remote_key": "tskey-auth-kX-abc123"}))
+    assert await ingest._check_in_once() == 200
+    await _drain()
+    assert sent[0]["remote"] == "wanted"
+    assert calls() == ["status", "join 26A14ABCDE"]
+    assert (tmp / "stdin").read_text() == "tskey-auth-kX-abc123\n"      # on stdin, not argv
+
+
+@pytest.mark.parametrize("state_now,key", [("joined", "tskey-auth-kX-abc123"), ("off", "tskey-auth-kX-abc123"),
+                                           ("wanted", "not-a-key"), ("wanted", None)])
+async def test_no_join_unless_wanted_and_given_a_key(creds, helper, monkeypatch, state_now, key):
+    state, calls, _ = helper
+    state.write_text(state_now)
+    reply = {"config_version": 0, "unchanged": True}
+    if key:
+        reply["remote_key"] = key
+    monkeypatch.setattr(ingest.data_server, "check_in", lambda *a, **k: (200, reply))
+    await ingest._check_in_once()
+    await _drain()
+    assert calls() == ["status"]
+
+
+async def test_without_the_helper_nothing_is_reported(creds, monkeypatch):
+    monkeypatch.setattr(ingest, "REMOTE_HELPER", "/nonexistent/schoolair-remote")
+    sent = []
+    monkeypatch.setattr(ingest.data_server, "check_in", lambda *a, **k: sent.append(k) or (200, {"unchanged": True}))
+    await ingest._check_in_once()
+    assert sent[0]["remote"] == ""
+
+
+async def test_an_odd_answer_from_the_helper_is_not_reported(helper):
+    state, _, _ = helper
+    state.write_text("whatever; rm")
+    assert await ingest._remote_status() == ""
+
+
+async def test_the_off_switch_comes_from_the_check_in_config(helper):
+    _, calls, _ = helper
+    await ingest._handle_response({"remote_access": False}, trusted=True)
+    await _drain()
+    await ingest._handle_response({"remote_access": True}, trusted=True)
+    await _drain()
+    await ingest._handle_response({"remote_access": False})          # old server: ignored
+    await _drain()
+    assert calls() == ["off", "on"]
+
+
+async def test_a_stuck_helper_is_stopped(helper):
+    rc, out = await ingest._remote("sleep", timeout=0.5)
+    assert rc == -1
+
+
+async def test_no_second_key_while_a_join_runs(helper):
+    ingest._remote_busy = True
+    try:
+        assert await ingest._remote_status() == ""
+    finally:
+        ingest._remote_busy = False
