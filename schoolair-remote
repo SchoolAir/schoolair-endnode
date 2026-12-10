@@ -23,6 +23,8 @@ SYSTEMCTL="${SYSTEMCTL:-systemctl}"
 SSHD="${SSHD:-/usr/sbin/sshd}"
 STATE_DIR="${STATE_DIR:-/var/lib/schoolair}"
 OFF_FILE="${STATE_DIR}/remote-off"
+# Staff testbeds keep key-only SSH from the LAN too, as a way back in (created by hand).
+KEEP_LAN_FILE="${STATE_DIR}/remote-keep-lan"
 SSHD_DROPIN="${SSHD_DROPIN:-/etc/ssh/sshd_config.d/01-schoolair-remote.conf}"
 ADMIN_USER="${ADMIN_USER:-admin}"
 AUTH_KEYS="${AUTH_KEYS:-/home/${ADMIN_USER}/.ssh/authorized_keys}"
@@ -61,12 +63,14 @@ lock_ssh() {
     mkdir -p "$(dirname "$SSHD_DROPIN")"
     # 01-: sshd keeps the first value it reads (Imager/cloud-init files are 50-).
     # 100.64.0.0/10 and fd7a:115c:a1e0::/48 are Tailscale's addresses.
+    local allow="AllowUsers ${ADMIN_USER}@100.64.0.0/10 ${ADMIN_USER}@fd7a:115c:a1e0::/48"
+    [ -f "$KEEP_LAN_FILE" ] && allow="# LAN kept open ($KEEP_LAN_FILE): team key only, from anywhere"
     cat > "$SSHD_DROPIN" <<EOF
 # schoolair-remote: team key only, only over the private network.
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 PermitRootLogin no
-AllowUsers ${ADMIN_USER}@100.64.0.0/10 ${ADMIN_USER}@fd7a:115c:a1e0::/48
+${allow}
 EOF
     if ! "$SSHD" -t >/dev/null 2>&1; then
         log "sshd rejected the new settings — put the old ones back"

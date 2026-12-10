@@ -124,3 +124,11 @@ def test_no_tailscale_no_join(box):
 
 def test_unknown_command(box):
     assert box.run("frobnicate")[0] == 2
+
+
+def test_a_testbed_can_keep_key_only_ssh_from_the_lan(box):
+    (box.path / "lib").mkdir()
+    (box.path / "lib" / "remote-keep-lan").touch()
+    assert box.run("join", "26917ABCDE", stdin=KEY)[0] == 0
+    dropin = box.read("SSHD_DROPIN")
+    assert "PasswordAuthentication no" in dropin and "AllowUsers" not in dropin.replace("# LAN", "")

@@ -250,7 +250,7 @@ ok "ssh disabled from the next boot (this session stays open until shutdown)"
 # Remote access (schoolair-remote): each clone joins on its own at its first
 # check-in. The source's network identity is cleared at the very end (below),
 # since that may be the link this script runs over.
-sudo rm -f /etc/ssh/sshd_config.d/01-schoolair-remote.conf /var/lib/schoolair/remote-off
+sudo rm -f /etc/ssh/sshd_config.d/01-schoolair-remote.conf /var/lib/schoolair/remote-off /var/lib/schoolair/remote-keep-lan
 ok "remote access: clones start unjoined"
 # Bench helpers' leftovers (registration-agent's one-shot set-up log).
 sudo rm -f /var/log/schoolair-bench.log

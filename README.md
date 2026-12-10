@@ -524,7 +524,9 @@ at a school can be fixed without a visit.
   repo.
 - **SSH after joining:** only the team's keys (`deploy/remote_access_keys`), never a password,
   and only from the private network (`100.64.0.0/10`), not from the school's LAN. Until a flower
-  has joined, its SSH stays as it was, so a failed join never locks anyone out.
+  has joined, its SSH stays as it was, so a failed join never locks anyone out. Staff testbeds
+  (bench, TEST, Edu1) keep key-only SSH from the LAN too: `/var/lib/schoolair/remote-keep-lan`,
+  made by hand, never on a school unit (`prepare_image.sh` removes it).
 - **Off-switch:** per flower, staff set `remote_access: false` in its check-in config; it
   leaves the network and stays off until set back to `true`. For all flowers, remove the
   Tailscale secrets in Supabase (no new joins) and remove devices in the Tailscale console.
