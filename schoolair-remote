@@ -41,8 +41,15 @@ backend_state() {
 status() {
     if [ -f "$OFF_FILE" ]; then echo off
     elif ! have_tailscale; then echo missing
-    elif [ "$(backend_state)" = "Running" ]; then echo joined
-    else echo wanted
+    else
+        case "$(backend_state)" in
+            Running) echo joined ;;
+            # Never logged in (or logged out): ask the server for a key.
+            NeedsLogin|NeedsMachineAuth|Stopped|"") echo wanted ;;
+            # Logged in but can't reach Tailscale (e.g. a school network blocks it):
+            # a new key would not help, and each join would only mint another one.
+            *) echo offline ;;
+        esac
     fi
 }
 

@@ -601,7 +601,7 @@ async def _check_in_once() -> int:
 # root-owned helper joins with it. The key is never written to disk by us.
 
 REMOTE_HELPER = os.getenv("SCHOOLAIR_REMOTE_HELPER", "/usr/local/bin/schoolair-remote")
-REMOTE_STATES = ("joined", "wanted", "off", "missing")
+REMOTE_STATES = ("joined", "wanted", "offline", "off", "missing")
 REMOTE_SUDO = ["sudo", "-n"]          # tests run the helper without sudo
 _remote_busy = False
 
@@ -633,7 +633,7 @@ _remote_install_at = 0.0               # monotonic time of the last install atte
 
 
 async def _remote_status() -> str:
-    """joined | wanted | off | missing, or "" when unknown (not reported).
+    """joined | wanted | offline | off | missing, or "" when unknown (not reported).
     "missing" (the update's install failed) retries the install once a day."""
     global _remote_install_at
     if _remote_busy:

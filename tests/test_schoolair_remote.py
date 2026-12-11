@@ -65,6 +65,17 @@ def test_status_follows_tailscale(box):
     assert box.run("status", environ={"TAILSCALE": str(box.path / "nope")}) == (0, "missing")
 
 
+def test_status_offline_when_logged_in_but_tailscale_unreachable(box):
+    # 2026-12-11: GCW9T joined at the office, then at a school that blocks Tailscale it
+    # sat in "Starting" and reported "wanted", so every check-in minted a new key.
+    for st in ("Starting", "NoState"):
+        (box.path / "ts-state").write_text(st)
+        assert box.run("status") == (0, "offline")
+    for st in ("NeedsLogin", "NeedsMachineAuth", "Stopped"):
+        (box.path / "ts-state").write_text(st)
+        assert box.run("status") == (0, "wanted")
+
+
 def test_join_uses_the_key_once_and_locks_ssh_to_the_team_key(box):
     rc, out = box.run("join", "26A14ABCDE", stdin=KEY + "\n")
     assert rc == 0, out

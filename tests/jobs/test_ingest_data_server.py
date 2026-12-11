@@ -192,6 +192,7 @@ async def test_check_in_reports_wanted_and_joins_with_the_key(creds, helper, mon
 
 
 @pytest.mark.parametrize("state_now,key", [("joined", "tskey-auth-kX-abc123"), ("off", "tskey-auth-kX-abc123"),
+                                           ("offline", "tskey-auth-kX-abc123"),
                                            ("wanted", "not-a-key"), ("wanted", None)])
 async def test_no_join_unless_wanted_and_given_a_key(creds, helper, monkeypatch, state_now, key):
     state, calls, _ = helper
@@ -256,3 +257,12 @@ async def test_a_missing_install_is_retried_once_a_day(helper, monkeypatch):
     await ingest._remote_status()
     await _drain()
     assert calls()[-1] == "install"
+
+
+async def test_offline_is_reported_as_such(creds, helper, monkeypatch):
+    state, _, _ = helper
+    state.write_text("offline")
+    sent = []
+    monkeypatch.setattr(ingest.data_server, "check_in", lambda *a, **k: sent.append(k) or (200, {"unchanged": True}))
+    await ingest._check_in_once()
+    assert sent[0]["remote"] == "offline"

@@ -516,9 +516,10 @@ at a school can be fixed without a visit.
 
 - **How:** each update installs [Tailscale](https://tailscale.com) (setup step 15e, from
   Tailscale's signed package source; its key ships in `deploy/`). The flower dials *out* to the
-  team's private network, so no school router or firewall needs changing.
-- **Joining:** each check-in reports `remote` (`schoolair-remote status`: joined, wanted, off,
-  missing). For "wanted", Supabase answers with a single-use key that expires in 10 minutes
+  team's private network, so most school routers need no change. A network that blocks
+  Tailscale altogether (BFIS, 2026-12-11) leaves the flower "offline" until the school allows it.
+- **Joining:** each check-in reports `remote` (`schoolair-remote status`: joined, wanted, offline, off,
+  missing; offline = logged in before but Tailscale is unreachable, so no new key is asked for). For "wanted", Supabase answers with a single-use key that expires in 10 minutes
   (unit-check-in, docs/unit-check-in.md in the schoolair repo). The flower joins as
   `flower-<unit code>` with the tag `tag:flower`. No key is ever stored on the card or in this
   repo.
