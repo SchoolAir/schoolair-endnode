@@ -210,7 +210,7 @@ journalctl -u schoolair -f
 ```
 
 - [ ] `[ingest] read:` lines appear every ~5 min with current readings
-- [ ] Within 30 min: `[ingest] drain: POST /node/aqc/v1/ingest → 200` (or similar success)
+- [ ] Within 30 min: `[upload] live reading sent` (or a drain line with a 200)
 - [ ] After drain: `[ingest] drain: cleared N readings from buffer`
 
 > **Shortcut for impatient testing:** temporarily reduce intervals in
