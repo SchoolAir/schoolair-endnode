@@ -232,7 +232,11 @@ nothing else needs. The plan is for the plain LED to stay the fallback:
   flower's board.
 
 **When it runs.** The sensor type is detected at a clone's first boot and on
-every setup/update. The flower is checked:
+every setup/update. A unit whose sensor didn't answer then (set up before the
+sensor was fitted) gets its type later, from the boot hardware check, a
+re-check (`schoolair-redetect`) or an update, whichever sees the sensor first;
+an indoor unit then looks for its flower and starts it. A known type is never
+changed. The flower is checked:
 - at every boot, before the flower starts (`schoolair-detect-hardware.service`).
   This catches a flower fitted or taken out between boots;
 - at a clone's first boot, and on every setup/update. While the flower service

@@ -12,6 +12,12 @@ Before=schoolair.service
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/python3 /home/admin/schoolair/hardware_record.py check
+# The check also writes the unit type when none was known (a unit set up
+# before its sensor was fitted). schoolair-detect-hardware.service was then
+# skipped at this boot, so an indoor unit without a flower marker looks for
+# its flower here and starts what was waiting on it. Every condition still
+# applies (the flower drop-in, pigpio-setup's). "-": never fails the check.
+ExecStartPost=-/bin/sh -c 'grep -qs indoor /etc/schoolair-unit-type && [ ! -e /etc/schoolair-flower-fitted ] || exit 0; /bin/bash /home/admin/schoolair/detect_flower.sh || exit 0; systemctl start --no-block schoolair-pigpio-setup.service schoolair-led.service schoolair-flower.service'
 TimeoutStartSec=60
 StandardOutput=journal
 StandardError=journal

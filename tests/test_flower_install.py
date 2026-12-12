@@ -338,3 +338,34 @@ def test_detecting_the_flower_stops_a_running_led_service(tmp_path):
 def test_update_does_not_restart_the_led_on_a_flower_unit():
     check = SETUP[SETUP.index("# A flower unit has no LED"):]
     assert check.index("[ ! -e /etc/schoolair-flower-fitted ]") < check.index("systemctl restart schoolair-led.service")
+
+
+def test_redetect_gives_a_bare_set_up_unit_its_type_then_starts_its_flower(tmp_path):
+    """BFIS, 2026-12-12: set up without the sensor, so no unit type. The
+    hardware check (first) writes it from the SEN6x; the flower is then found
+    and started."""
+    sa = tmp_path / "schoolair"
+    sa.mkdir()
+    (sa / "hardware_record.py").write_text(
+        f'open("{tmp_path}/unit-type", "w").write("indoor\\n")\n'
+        f'open("{tmp_path}/log", "a").write("check\\n")\n')
+    (sa / "detect_flower.sh").write_text(f'echo detect >> "{tmp_path}/log"\nexit 0\n')
+    systemctl = tmp_path / "systemctl"
+    systemctl.write_text(f'#!/bin/sh\necho "$@" >> "{tmp_path}/log"\n[ "$1" = is-active ] && exit 3\nexit 0\n')
+    systemctl.chmod(0o755)
+    env = {**os.environ, "SCHOOLAIR_DIR": str(sa), "DONE_FILE": str(tmp_path / "done"),
+           "UNIT_TYPE_FILE": str(tmp_path / "unit-type"), "SYSTEMCTL": str(systemctl),
+           "FLOWER_MOVING_FLAG": str(tmp_path / "moving")}
+    r = subprocess.run(["bash", str(ROOT / "schoolair-redetect")], env=env,
+                       capture_output=True, text=True, timeout=10)
+    log = (tmp_path / "log").read_text().splitlines()
+    assert r.returncode == 0
+    assert log.index("check") < log.index("detect") < log.index("start schoolair-flower.service")
+
+
+def test_an_update_starts_a_fitted_flower_that_is_not_running():
+    """The same unit on an update: ensure_unit_type writes indoor, detect_flower
+    finds the board, and the flower must start although its code is unchanged."""
+    block = SETUP[SETUP.index("New flower code only takes effect on restart"):]
+    cond = block[:block.index("systemctl restart schoolair-flower.service")]
+    assert '[ -e /etc/schoolair-flower-fitted ] && ! systemctl is-active --quiet schoolair-flower.service' in cond

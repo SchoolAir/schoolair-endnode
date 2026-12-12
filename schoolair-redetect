@@ -31,6 +31,12 @@ if [ -n "$request" ] && ! [[ "$request" =~ ^[A-Za-z0-9._-]{1,64}$ ]]; then
     exit 2
 fi
 
+# The SEN6x and the status-light assumption, into the hardware record (the
+# flower goes there with detect_flower.sh below). First: it also writes the
+# unit type when none is known yet (a unit set up before its sensor was
+# fitted), so such a unit's flower is looked for straight away.
+python3 "${SCHOOLAIR_DIR}/hardware_record.py" check || log "could not update the hardware record"
+
 if grep -qs indoor "$UNIT_TYPE_FILE"; then
     # Same wait as schoolair_setup.sh: never cut a move (a blind home ~100 s).
     for _ in $(seq 1 150); do
@@ -53,10 +59,6 @@ if grep -qs indoor "$UNIT_TYPE_FILE"; then
 else
     log "not an indoor unit — no flower to look for"
 fi
-
-# The SEN6x and the status-light assumption, into the hardware record (the
-# flower went there with detect_flower.sh above).
-python3 "${SCHOOLAIR_DIR}/hardware_record.py" check || log "could not update the hardware record"
 
 if [ -n "$request" ]; then
     mkdir -p "$(dirname "$DONE_FILE")"
