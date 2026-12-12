@@ -176,3 +176,45 @@ def test_cli_records_sen6x_output_and_the_led_assumption(tmp_path, hardware_file
 
 def test_cli_rejects_bad_usage():
     assert _cli("part", "flower", "maybe", "flower").returncode == 2
+
+
+# ── The unit type, when none is known (BFIS, 2026-12-12) ──────────────────────
+
+@pytest.mark.parametrize("model, before, written, after", [
+    ("SEN63C", None, "indoor", "indoor\n"),          # set up bare: no file yet
+    ("SEN65", None, "outdoor", "outdoor\n"),
+    ("SEN63C", "", "indoor", "indoor\n"),            # empty or junk counts as unknown
+    ("SEN63C", "unknown\n", "indoor", "indoor\n"),
+    ("SEN63C", "outdoor\n", None, "outdoor\n"),      # a known type is never overwritten
+    ("SEN65", "indoor\n", None, "indoor\n"),
+    (None, None, None, None),                        # no sensor: nothing to go on
+])
+def test_ensure_unit_type(tmp_path, monkeypatch, model, before, written, after):
+    f = tmp_path / "unit-type"
+    if before is not None:
+        f.write_text(before)
+    monkeypatch.setattr(hr, "UNIT_TYPE_FILE", str(f))
+    assert hr.ensure_unit_type(model) == written
+    assert (f.read_text() if f.exists() else None) == after
+
+
+def test_check_writes_a_missing_unit_type_before_the_led_assumption(tmp_path, hardware_file):
+    unit_type, latest = tmp_path / "unit-type", tmp_path / "latest.json"
+    latest.write_text(json.dumps({"recorded_at": datetime.now(timezone.utc).isoformat(),
+                                  "data": {"sen6x": {"co2": 650}}}))
+    r = _cli("check", env_extra={"UNIT_TYPE_FILE": str(unit_type), "LATEST_READING_FILE": str(latest)})
+    assert r.returncode == 0 and "now indoor" in r.stdout
+    assert unit_type.read_text() == "indoor\n"
+    assert json.loads(hardware_file.read_text())["parts"]["status_led"]["present"] is True
+    r = _cli("check", env_extra={"UNIT_TYPE_FILE": str(unit_type), "LATEST_READING_FILE": str(latest)})
+    assert "now indoor" not in r.stdout                # second time: already known
+
+
+def test_the_boot_check_looks_for_the_flower_of_a_unit_that_just_got_its_type():
+    svc = (ROOT / "deploy" / "schoolair-hardware-check.service").read_text()
+    post = next(l for l in svc.splitlines() if l.startswith("ExecStartPost="))
+    assert post.startswith("ExecStartPost=-")         # never fails the check
+    assert "grep -qs indoor /etc/schoolair-unit-type" in post and "[ ! -e /etc/schoolair-flower-fitted ]" in post
+    assert post.index("detect_flower.sh") < post.index("systemctl start --no-block")
+    for unit in ("schoolair-pigpio-setup.service", "schoolair-led.service", "schoolair-flower.service"):
+        assert unit in post

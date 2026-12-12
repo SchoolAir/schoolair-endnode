@@ -232,7 +232,11 @@ nothing else needs. The plan is for the plain LED to stay the fallback:
   flower's board.
 
 **When it runs.** The sensor type is detected at a clone's first boot and on
-every setup/update. The flower is checked:
+every setup/update. A unit whose sensor didn't answer then (set up before the
+sensor was fitted) gets its type later, from the boot hardware check, a
+re-check (`schoolair-redetect`) or an update, whichever sees the sensor first;
+an indoor unit then looks for its flower and starts it. A known type is never
+changed. The flower is checked:
 - at every boot, before the flower starts (`schoolair-detect-hardware.service`).
   This catches a flower fitted or taken out between boots;
 - at a clone's first boot, and on every setup/update. While the flower service
@@ -516,9 +520,10 @@ at a school can be fixed without a visit.
 
 - **How:** each update installs [Tailscale](https://tailscale.com) (setup step 15e, from
   Tailscale's signed package source; its key ships in `deploy/`). The flower dials *out* to the
-  team's private network, so no school router or firewall needs changing.
-- **Joining:** each check-in reports `remote` (`schoolair-remote status`: joined, wanted, off,
-  missing). For "wanted", Supabase answers with a single-use key that expires in 10 minutes
+  team's private network, so most school routers need no change. A network that blocks
+  Tailscale altogether (BFIS, 2026-12-11) leaves the flower "offline" until the school allows it.
+- **Joining:** each check-in reports `remote` (`schoolair-remote status`: joined, wanted, offline, off,
+  missing; offline = logged in before but Tailscale is unreachable, so no new key is asked for). For "wanted", Supabase answers with a single-use key that expires in 10 minutes
   (unit-check-in, docs/unit-check-in.md in the schoolair repo). The flower joins as
   `flower-<unit code>` with the tag `tag:flower`. No key is ever stored on the card or in this
   repo.

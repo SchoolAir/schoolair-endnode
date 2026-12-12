@@ -1088,7 +1088,11 @@ if [[ "$MODE" == "--update" ]]; then
     # Its drop-in's conditions still keep it off where no flower is fitted (an
     # unmet condition skips the start; it is not a failure).
     # Also after a journald restart (step 2b), or its log lines are not kept.
-    if [ "$FLOWER_CHANGED" = 1 ] || [ "${JOURNALD_RESTARTED:-0}" = 1 ]; then
+    # And a flower fitted but not running: a unit set up before its sensor was
+    # fitted only learns here that it is indoor (ensure_unit_type), and
+    # detect_flower.sh above has just found its flower.
+    if [ "$FLOWER_CHANGED" = 1 ] || [ "${JOURNALD_RESTARTED:-0}" = 1 ] \
+       || { [ -e /etc/schoolair-flower-fitted ] && ! systemctl is-active --quiet schoolair-flower.service; }; then
         wait_for_flower_move
         systemctl restart schoolair-flower.service || warn "schoolair-flower.service restart failed"
     fi

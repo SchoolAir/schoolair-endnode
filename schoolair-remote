@@ -41,8 +41,15 @@ backend_state() {
 status() {
     if [ -f "$OFF_FILE" ]; then echo off
     elif ! have_tailscale; then echo missing
-    elif [ "$(backend_state)" = "Running" ]; then echo joined
-    else echo wanted
+    else
+        case "$(backend_state)" in
+            Running) echo joined ;;
+            # Never logged in (or logged out): ask the server for a key.
+            NeedsLogin|NeedsMachineAuth|Stopped|"") echo wanted ;;
+            # Logged in but can't reach Tailscale (e.g. a school network blocks it):
+            # a new key would not help, and each join would only mint another one.
+            *) echo offline ;;
+        esac
     fi
 }
 
@@ -107,8 +114,28 @@ join() {
     lock_ssh
 }
 
+# Retry of setup step 15e, for a flower whose install failed (a network that
+# blocked the download, a busy package manager). ingest runs it at most once a
+# day while the status is "missing". Same signed source as the setup step.
+install_tailscale() {
+    have_tailscale && { log "tailscale already installed"; return 0; }
+    local codename list keyring
+    codename="$(. /etc/os-release 2>/dev/null; echo "${VERSION_CODENAME:-}")"
+    [ -n "$codename" ] || { log "unknown OS release"; return 1; }
+    list="${APT_LIST:-/etc/apt/sources.list.d/tailscale.list}"
+    keyring="${APT_KEYRING:-/usr/share/keyrings/tailscale-archive-keyring.gpg}"
+    install -m 644 "$(dirname "$TEAM_KEYS")/tailscale-archive-keyring.gpg" "$keyring" || return 1
+    echo "deb [signed-by=${keyring}] https://pkgs.tailscale.com/stable/raspbian ${codename} main" > "$list" || return 1
+    export DEBIAN_FRONTEND=noninteractive
+    nice -n 19 ionice -c3 "${APT_GET:-apt-get}" -o DPkg::Lock::Timeout=300 update -qq \
+        -o Dir::Etc::sourcelist="$list" -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 || return 1
+    nice -n 19 ionice -c3 "${APT_GET:-apt-get}" -o DPkg::Lock::Timeout=300 install -y -qq tailscale || return 1
+    log "tailscale installed"
+}
+
 case "${1:-}" in
     status) status ;;
+    install) install_tailscale ;;
     join)   join "${2:-}" ;;
     off)
         mkdir -p "$STATE_DIR" && touch "$OFF_FILE"
@@ -118,5 +145,5 @@ case "${1:-}" in
     on)
         rm -f "$OFF_FILE"
         log "remote access allowed; the next check-in joins" ;;
-    *) echo "usage: schoolair-remote status | join UNITCODE (key on stdin) | off | on" >&2; exit 2 ;;
+    *) echo "usage: schoolair-remote status | install | join UNITCODE (key on stdin) | off | on" >&2; exit 2 ;;
 esac

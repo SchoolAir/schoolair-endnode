@@ -17,7 +17,7 @@ reply fields it actually reads; anything else in a reply is ignored.
 | `NEW_SERVER_URL` | `.env`, **written by the wizard at registration** (= `NEW_SERVER_BASE_URL`) | upload, validate, alerts |
 | `NEW_INGEST_URL` | `.env`, optional | overrides `{NEW_SERVER_URL}/aqc/v1/ingest` |
 | `NEW_AUTH_TOKEN` | `.env`, written at registration (the register reply's `auth_token`) | Bearer token on every call after registration |
-| `SERVER_URL`, `INGEST_URL`, `AUTH_TOKEN` | `.env` | legacy RMIT server `data.schoolair.org` (mirror, below) |
+| `AUTH_TOKEN` | `.env` | only a "registered" marker since 2.3.39 (the copy to the old RMIT server and its LEGACY registration were removed then) |
 
 So there are two places: the code constant for registration, and `.env` for
 everything afterwards. A unit registered today keeps talking to
@@ -158,14 +158,6 @@ after a breach of `criteria` is verified on re-reads:
 ```
 Reply not read. Unsent alerts are buffered (50, then SQLite) and retried after
 each good upload.
-
-## 8. Legacy mirror (RMIT server)
-
-`POST {INGEST_URL}` (default `https://data.schoolair.org/node/aqc/v1/ingest`),
-`Authorization: Bearer <AUTH_TOKEN>`, body `{"measurements": [<reading>]}`.
-Every live reading, best effort, reply only logged. The hotspot page also has a
-"LEGACY" site option that registers at `https://data.schoolair.org/node/aqc/register`
-with `{"cpu_serial", "nickname"}`.
 
 ## Not server calls
 

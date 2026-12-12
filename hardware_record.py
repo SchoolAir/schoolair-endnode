@@ -244,6 +244,29 @@ def check_sen6x() -> "tuple[str | None, bool]":
     return model, model is not None or r.returncode != SEN6X_NOT_READY
 
 
+# The type each SEN6x model makes a unit (as detect_unit_type.sh decides).
+UNIT_TYPE_OF = {"SEN63C": "indoor", "SEN65": "outdoor"}
+
+
+def ensure_unit_type(model: "str | None") -> "str | None":
+    """Write the unit type from the SEN6x found when none is known yet; return
+    the type written, or None. A unit set up without its sensor (BFIS,
+    2026-12-12: six Pis registered bare at home, their SEN6x fitted on site)
+    never got /etc/schoolair-unit-type at first boot, and everything
+    indoor-only, the flower included, stayed off. A known type is never
+    overwritten."""
+    unit = UNIT_TYPE_OF.get(model or "")
+    if unit is None:
+        return None
+    try:
+        if Path(UNIT_TYPE_FILE).read_text().strip() in ("indoor", "outdoor"):
+            return None
+    except OSError:
+        pass
+    write_atomic(UNIT_TYPE_FILE, unit + "\n")
+    return unit
+
+
 def led_observation() -> dict:
     """The status light is assumed on indoor units, not on outdoor ones."""
     try:
@@ -258,6 +281,7 @@ def led_observation() -> dict:
 
 USAGE = """usage:
   hardware_record.py check                    SEN6x + status-light assumption, now
+                                              (and the unit type, when none is known)
   hardware_record.py sen6x [EXIT_STATUS]      record sen6x_read output read from stdin
   hardware_record.py part NAME yes|no|unknown KIND
   hardware_record.py led                      status-light assumption, from the unit type
@@ -269,8 +293,11 @@ def main(argv: "list[str]") -> int:
     cmd = argv[0] if argv else ""
     if cmd == "check":
         model, conclusive = check_sen6x()
+        written = ensure_unit_type(model)       # first, so the LED assumption sees it
         update(sen6x_observations(model, conclusive) + [led_observation()])
         print(f"[hardware] SEN6x: {model or ('none' if conclusive else 'unknown')}")
+        if written:
+            print(f"[hardware] unit type was unknown; now {written}")
     elif cmd == "sen6x":
         text = sys.stdin.read()
         status = int(argv[1]) if len(argv) > 1 and argv[1].lstrip("-").isdigit() else 0

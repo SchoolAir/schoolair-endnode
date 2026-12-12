@@ -116,7 +116,7 @@ def _confirm_update_if_pending() -> None:
     except OSError as e:
         print(f"[OTA] Warning: could not clear pending-update marker: {e}")
 
-VERSION = "2.3.48"
+VERSION = "2.3.50"
 
 
 def _version_tuple(v: str) -> tuple[int, ...]:
@@ -601,7 +601,7 @@ async def _check_in_once() -> int:
 # root-owned helper joins with it. The key is never written to disk by us.
 
 REMOTE_HELPER = os.getenv("SCHOOLAIR_REMOTE_HELPER", "/usr/local/bin/schoolair-remote")
-REMOTE_STATES = ("joined", "wanted", "off", "missing")
+REMOTE_STATES = ("joined", "wanted", "offline", "off", "missing")
 REMOTE_SUDO = ["sudo", "-n"]          # tests run the helper without sudo
 _remote_busy = False
 
@@ -628,12 +628,37 @@ async def _remote(*args: str, stdin: "bytes | None" = None, timeout: float = 30)
     return proc.returncode, out.decode(errors="replace").strip()
 
 
+REMOTE_INSTALL_EVERY_S = 24 * 3600
+_remote_install_at = 0.0               # monotonic time of the last install attempt
+
+
 async def _remote_status() -> str:
-    """joined | wanted | off | missing, or "" when unknown (not reported)."""
+    """joined | wanted | offline | off | missing, or "" when unknown (not reported).
+    "missing" (the update's install failed) retries the install once a day."""
+    global _remote_install_at
     if _remote_busy:
         return ""                      # a join is running: don't ask for another key
     rc, out = await _remote("status")
-    return out if rc == 0 and out in REMOTE_STATES else ""
+    state = out if rc == 0 and out in REMOTE_STATES else ""
+    now = _time_mod.monotonic()
+    if state == "missing" and (not _remote_install_at or now - _remote_install_at >= REMOTE_INSTALL_EVERY_S):
+        _remote_install_at = now
+        asyncio.create_task(_remote_install())
+    return state
+
+
+async def _remote_install() -> None:
+    global _remote_busy
+    if _remote_busy:
+        return
+    _remote_busy = True
+    try:
+        rc, out = await _remote("install", timeout=1200)
+        if out:
+            print(out[-1000:])
+        print(f"[remote] install {'done' if rc == 0 else f'failed (exit {rc}) — trying again in a day'}")
+    finally:
+        _remote_busy = False
 
 
 async def _remote_join(key: str, unit: str) -> None:

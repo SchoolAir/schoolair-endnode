@@ -164,7 +164,7 @@ def helper(monkeypatch, tmp_path):
     script = tmp_path / "schoolair-remote"
     script.write_text(f'#!/bin/bash\necho "$*" >> "{log}"\n'
                       f'case "$1" in status) cat "{state}";; join) cat > "{tmp_path}/stdin"; echo joined;; '
-                      f'sleep) sleep 5;; esac\n')
+                      f'sleep) sleep 5;; install) echo installed;; esac\n')
     script.chmod(0o755)
     monkeypatch.setattr(ingest, "REMOTE_HELPER", str(script))
     monkeypatch.setattr(ingest, "REMOTE_SUDO", [])
@@ -192,6 +192,7 @@ async def test_check_in_reports_wanted_and_joins_with_the_key(creds, helper, mon
 
 
 @pytest.mark.parametrize("state_now,key", [("joined", "tskey-auth-kX-abc123"), ("off", "tskey-auth-kX-abc123"),
+                                           ("offline", "tskey-auth-kX-abc123"),
                                            ("wanted", "not-a-key"), ("wanted", None)])
 async def test_no_join_unless_wanted_and_given_a_key(creds, helper, monkeypatch, state_now, key):
     state, calls, _ = helper
@@ -241,3 +242,27 @@ async def test_no_second_key_while_a_join_runs(helper):
         assert await ingest._remote_status() == ""
     finally:
         ingest._remote_busy = False
+
+
+async def test_a_missing_install_is_retried_once_a_day(helper, monkeypatch):
+    state, calls, _ = helper
+    state.write_text("missing")
+    monkeypatch.setattr(ingest, "_remote_install_at", 0.0)
+    assert await ingest._remote_status() == "missing"
+    await _drain()
+    assert await ingest._remote_status() == "missing"      # same day: no second try
+    await _drain()
+    assert calls() == ["status", "install", "status"]
+    monkeypatch.setattr(ingest, "_remote_install_at", ingest._time_mod.monotonic() - 25 * 3600)
+    await ingest._remote_status()
+    await _drain()
+    assert calls()[-1] == "install"
+
+
+async def test_offline_is_reported_as_such(creds, helper, monkeypatch):
+    state, _, _ = helper
+    state.write_text("offline")
+    sent = []
+    monkeypatch.setattr(ingest.data_server, "check_in", lambda *a, **k: sent.append(k) or (200, {"unchanged": True}))
+    await ingest._check_in_once()
+    assert sent[0]["remote"] == "offline"
