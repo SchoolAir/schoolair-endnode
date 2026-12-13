@@ -1135,6 +1135,69 @@ async def test_redetect_ignores_bad_requests_and_waits_for_an_update(hw_files):
         mock_exec.assert_not_called()
 
 
+# ── A sensor that answers on a unit with no type (BFIS, 2026-12-12) ──────────
+
+@pytest.fixture
+def typed(monkeypatch):
+    monkeypatch.setattr(ingest, "_typed_from_sensor", False)
+
+
+def _proc():
+    proc = AsyncMock()
+    proc.returncode = 0
+    proc.communicate.return_value = (b"", b"")
+    return proc
+
+
+async def test_a_sensor_answering_on_an_untyped_unit_rechecks_once(hw_files, typed):
+    with patch("asyncio.create_subprocess_exec", return_value=_proc()) as mock_exec:
+        ingest._maybe_type_from_sensor("SEN63C")
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        # No request id: nothing to report to the server.
+        assert mock_exec.call_args.args == ("sudo", "-n", "/usr/local/bin/schoolair-redetect")
+        mock_exec.reset_mock()
+        ingest._maybe_type_from_sensor("SEN63C")         # every later sample
+        await asyncio.sleep(0)
+        mock_exec.assert_not_called()
+    assert not (hw_files / "redetect-done").exists()
+
+
+@pytest.mark.parametrize("unit, model", [("indoor", "SEN63C"), ("outdoor", "SEN65"), (None, None)])
+async def test_no_recheck_when_the_type_is_known_or_no_sensor(hw_files, typed, unit, model):
+    if unit:
+        (hw_files / "unit-type").write_text(unit)
+    with patch("asyncio.create_subprocess_exec", AsyncMock()) as mock_exec:
+        ingest._maybe_type_from_sensor(model)
+        await asyncio.sleep(0)
+        mock_exec.assert_not_called()
+
+
+async def test_a_recheck_skipped_for_an_update_is_tried_again(hw_files, typed):
+    ingest._update_in_progress = True
+    try:
+        with patch("asyncio.create_subprocess_exec", AsyncMock()) as mock_exec:
+            ingest._maybe_type_from_sensor("SEN63C")
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            mock_exec.assert_not_called()
+    finally:
+        ingest._update_in_progress = False
+    with patch("asyncio.create_subprocess_exec", return_value=_proc()) as mock_exec:
+        ingest._maybe_type_from_sensor("SEN63C")
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        mock_exec.assert_called_once()
+
+
+async def test_the_read_loop_asks_with_the_model_it_read(hw_files, typed):
+    with patch("jobs.ingest._read_all_sensors", return_value={"sen6x": {"co2": 600}}), \
+         patch("jobs.ingest._note_sen6x"), patch("jobs.ingest.state"), \
+         patch("jobs.ingest._maybe_type_from_sensor") as ask:
+        await ingest._take_sample([])
+    ask.assert_called_once_with("SEN63C")
+
+
 # ── Bluetooth on request ──────────────────────────────────────────────────────
 
 def test_auth_headers_report_the_last_bluetooth_request_done(hw_files):

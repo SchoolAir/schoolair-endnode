@@ -116,7 +116,7 @@ def _confirm_update_if_pending() -> None:
     except OSError as e:
         print(f"[OTA] Warning: could not clear pending-update marker: {e}")
 
-VERSION = "2.3.50"
+VERSION = "2.3.51"
 
 
 def _version_tuple(v: str) -> tuple[int, ...]:
@@ -818,17 +818,20 @@ def _maybe_redetect(response: dict) -> None:
     asyncio.create_task(_run_redetect(request))
 
 
-async def _run_redetect(request: str) -> None:
+async def _run_redetect(request: str = "") -> bool:
+    """Run schoolair-redetect; request is the server's id ("" when the unit
+    asks itself, see _maybe_type_from_sensor). False if skipped."""
     global _redetect_in_progress
     # An update re-checks too, and both start and stop the flower: one at a
     # time. The server repeats the request, so a skipped one comes back.
     if _redetect_in_progress or _update_in_progress:
-        return
+        return False
     _redetect_in_progress = True
-    print(f"[hardware] Server asked for a re-check ({request}) — running schoolair-redetect")
+    if request:
+        print(f"[hardware] Server asked for a re-check ({request}) — running schoolair-redetect")
     try:
         proc = await asyncio.create_subprocess_exec(
-            "sudo", "-n", "/usr/local/bin/schoolair-redetect", request,
+            "sudo", "-n", "/usr/local/bin/schoolair-redetect", *([request] if request else []),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
         )
@@ -840,6 +843,28 @@ async def _run_redetect(request: str) -> None:
         print(f"[hardware] Re-check failed: {e}")
     finally:
         _redetect_in_progress = False
+    return True
+
+
+# A unit whose SEN6x didn't answer at setup has no unit type, so its flower
+# never started (BFIS, 2026-12-12). When a sensor answers later (fitted,
+# reseated or swapped while the unit runs; read_sensor() re-starts it), the
+# unit re-checks itself once: schoolair-redetect writes the type from the
+# sensor, finds the flower and starts it. No restart needed.
+_typed_from_sensor = False
+
+
+def _maybe_type_from_sensor(model: "str | None") -> None:
+    global _typed_from_sensor
+    if _typed_from_sensor or not model or _hardware() != "unknown":
+        return
+    _typed_from_sensor = True
+    print(f"[hardware] {model} answers but the unit type is unknown — re-checking the hardware")
+    async def run():
+        global _typed_from_sensor
+        if not await _run_redetect():
+            _typed_from_sensor = False      # an update or re-check was running: next sample
+    asyncio.create_task(run())
 
 
 # ── Bluetooth on request ──────────────────────────────────────────────────────
@@ -1268,6 +1293,7 @@ async def _take_sample(active_sensors: list, recorded_at: str | None = None, kee
     model = hardware_record.model_in_reading(data)
     if model:
         _note_sen6x(model, now)
+        _maybe_type_from_sensor(model)
     change = _incident.observe(data, now)
     state.set(data, recorded_at, mode=_mode())
     if change == "start":

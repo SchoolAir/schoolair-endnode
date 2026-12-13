@@ -234,7 +234,9 @@ nothing else needs. The plan is for the plain LED to stay the fallback:
 **When it runs.** The sensor type is detected at a clone's first boot and on
 every setup/update. A unit whose sensor didn't answer then (set up before the
 sensor was fitted) gets its type later, from the boot hardware check, a
-re-check (`schoolair-redetect`) or an update, whichever sees the sensor first;
+re-check (`schoolair-redetect`), an update, or the telemetry service as soon as
+the sensor answers while the unit runs (it then runs the re-check itself),
+whichever sees the sensor first;
 an indoor unit then looks for its flower and starts it. A known type is never
 changed. The flower is checked:
 - at every boot, before the flower starts (`schoolair-detect-hardware.service`).
