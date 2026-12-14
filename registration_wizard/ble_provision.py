@@ -122,6 +122,16 @@ async def _detect_sensor() -> "str | None":
         return None
 
 
+def _wiring() -> str:
+    """The wiring check's summary for the setup page: "ok", fault codes such as
+    "IN4-open,sensor", or "" (not checked yet)."""
+    try:
+        return hardware_record.wiring_summary()
+    except Exception as e:
+        log(f"could not read the wiring check: {e}")
+        return ""
+
+
 def _hardware_model() -> str:
     try:
         return Path("/proc/device-tree/model").read_text().rstrip("\x00").strip()
@@ -342,6 +352,9 @@ class Provisioner:
     def _idle_status(self) -> None:
         # creds 2: takes {device_id, token} from the install page (data_server.py)
         about = {"sensor": self.sensor, "wifi": self.wifi, "creds": ble_flow.CREDS_VERSION}
+        wiring = _wiring()
+        if wiring:
+            about["wiring"] = wiring     # "ok" or fault codes (hardware_record.py, "Wiring faults")
         if UNIT_ID:
             about["unit"] = UNIT_ID      # the install page saves it (flower_stock.unit_code)
         if self.registered_as is None:

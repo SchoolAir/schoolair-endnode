@@ -116,7 +116,7 @@ def _confirm_update_if_pending() -> None:
     except OSError as e:
         print(f"[OTA] Warning: could not clear pending-update marker: {e}")
 
-VERSION = "2.3.51"
+VERSION = "2.3.52"
 
 
 def _version_tuple(v: str) -> tuple[int, ...]:
@@ -363,6 +363,16 @@ def _hardware() -> str:
     return unit
 
 
+def _wiring() -> str:
+    """The wiring check's one-line answer for the check-in: "ok", fault codes
+    ("IN4-open,sensor"), or "" when nothing was checked (hardware_record.py,
+    "Wiring faults"). Never lets a bad record stop a check-in."""
+    try:
+        return hardware_record.wiring_summary()
+    except Exception:
+        return ""
+
+
 def _redetect_done() -> str:
     """Id of the server's last re-check request this unit carried out, or ""."""
     return _read_done(REDETECT_DONE_FILE)
@@ -577,7 +587,8 @@ async def _check_in_once() -> int:
     loop = asyncio.get_running_loop()
     status, reply = await loop.run_in_executor(None, lambda: data_server.check_in(
         _device_id(), _upload_token(), unit, have,
-        firmware=VERSION, channel=_channel(), hardware=_hardware(), remote=remote))
+        firmware=VERSION, channel=_channel(), hardware=_hardware(), remote=remote,
+        wiring=_wiring()))
     if status == 401:
         print("[check-in] refused (401): this flower's registration is no longer accepted")
         return status

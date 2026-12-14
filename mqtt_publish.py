@@ -32,10 +32,14 @@ Every minute, how the unit is doing:
                                          broker on a private network: MQTT_SEND_SSID)
     .../{unit}/wifi_rssi      -48        Wi-Fi signal, dBm (above -67 is good)
     .../{unit}/uptime         86400      seconds since the Pi started
+    .../{unit}/wiring         ok         the unit's own wiring check: ok, or fault codes
+                                         such as IN4-open,sensor (hardware_record.py,
+                                         "Wiring faults"); absent until first checked
     .../{unit}/flower_height  64.1       flower units: the stem's height, mm
     .../{unit}/flower_state   known      flower units: known / unknown (homes next) /
                                          moving, or stopped / failed when the flower
-                                         service is not running (then no activity)
+                                         service is not running (then no activity), or
+                                         wiring fault when a motor wire is wrong
     .../{unit}/flower_activity homing    flower units: what it is doing right now (homing,
                                          nod, status nod, shiver, bounce, moving); empty
                                          while it stands still. Sent as soon as it changes.
@@ -88,6 +92,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import device_identity  # noqa: E402
+import hardware_record  # noqa: E402
 import mqtt_server_config  # noqa: E402
 
 ENV_PATH = Path(os.getenv("SCHOOLAIR_ENV", str(HERE / ".env")))
@@ -95,6 +100,7 @@ LATEST_FILE = os.getenv("LATEST_READING_FILE", "/run/schoolair/latest.json")
 FLOWER_MARKER = os.getenv("FLOWER_MARKER", "/etc/schoolair-flower-fitted")
 UNIT_TYPE_FILE = os.getenv("UNIT_TYPE_FILE", "/etc/schoolair-unit-type")
 FLOWER_CAL = os.getenv("FLOWER_CALIBRATION", "/home/admin/flower/calibration.json")
+WIRING_FAULT = os.getenv("WIRING_FAULT", "/run/schoolair-motor-wiring-fault")  # detect_flower.sh
 PROC_WIRELESS = os.getenv("PROC_WIRELESS", "/proc/net/wireless")
 PROC_UPTIME = os.getenv("PROC_UPTIME", "/proc/uptime")
 DEFAULT_HOST = os.getenv("SCHOOLAIR_MQTT_DEFAULT_HOST", "cp-localmqtt.com")   # override: tests only
@@ -376,13 +382,27 @@ def flower_status(path: str = FLOWER_CAL, service=flower_service_state) -> dict:
         out["flower_activity"] = activity if isinstance(activity, str) else ""
         down = _SERVICE_DOWN.get(service() if callable(service) else service)
         if down:
+            # Kept still on purpose: a motor wire is wrong (detect_flower.sh).
+            if os.path.exists(WIRING_FAULT):
+                down = "wiring fault"
             out["flower_state"], out["flower_activity"] = down, ""
     return out
 
 
-def status_values(ssid=None, wireless_text=None, uptime_text=None, flower=None) -> dict:
+def wiring_status() -> str:
+    """hardware_record.wiring_summary(), or "" if the record can't be read."""
+    try:
+        return hardware_record.wiring_summary()
+    except Exception:
+        return ""
+
+
+def status_values(ssid=None, wireless_text=None, uptime_text=None, flower=None, wiring=None) -> dict:
     """The every-minute values; anything unreadable is left out."""
     values = {}
+    wiring = wiring_status() if wiring is None else wiring
+    if wiring:
+        values["wiring"] = wiring
     if ssid:
         values["wifi_ssid"] = ssid
     rssi = parse_wireless(wireless_text if wireless_text is not None else _read(PROC_WIRELESS))
@@ -428,8 +448,9 @@ HA_SENSORS = {
     "wifi_ssid":     ("Wi-Fi network", None, None, True),
     "wifi_rssi":     ("Wi-Fi signal", "dBm", "signal_strength", True),
     "uptime":        ("Uptime", "s", "duration", True),
+    "wiring":        ("Wiring", None, None, True),
 }
-_TEXT_SENSORS = {"flower_state", "flower_activity", "wifi_ssid", "mode"}
+_TEXT_SENSORS = {"flower_state", "flower_activity", "wifi_ssid", "mode", "wiring"}
 
 
 def discovery_messages(names, unit: str, base: str, info: dict, ha_prefix: str) -> list:

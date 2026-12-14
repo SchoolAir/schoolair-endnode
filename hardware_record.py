@@ -277,6 +277,82 @@ def led_observation() -> dict:
     return {"part": "status_led", "found": found, "kind": "status_led", "how": "assumed", "basis": LED_BASIS}
 
 
+# ── Wiring faults ─────────────────────────────────────────────────────────────
+#
+# Kids wire the dock, and a wire on the wrong pin is hard to see in there
+# (APV8D, 2026-12-13: IN4 on pin 17, 3.3 V, instead of 16; the motor only
+# turned one way). What the unit can tell by itself goes into the record as
+# "wiring": {"motor": [codes], "motor_checked": ...}, and wiring_faults() adds
+# the sensor. The check-in (X-Wiring), MQTT (wiring) and the Bluetooth setup
+# report it; the phone pages turn the codes into words (wiring_text below).
+#
+#   IN1-open … IN4-open    detect_flower.sh: the driver board answers on the
+#                          other motor pins but not this one (wire missing,
+#                          loose or on another pin)
+#   IN1-power … IN4-power  the pin reads high even with its pull-down: a power
+#                          wire is on it
+#   sensor                 no SEN6x answers (the boot check found none)
+#
+# What it can't tell: motor wires in reverse order (the motor turns
+# backwards; only a person watching the first move sees it), or the motor
+# itself behind the board's socket.
+
+MOTOR_PINS = {"IN1": 11, "IN2": 13, "IN3": 15, "IN4": 16}   # physical header pins
+_MOTOR_CODE = re.compile(r"^IN[1-4]-(open|power)$")
+
+
+def set_motor_wiring(codes: "list[str]", path: "str | None" = None, now: "str | None" = None) -> dict:
+    """Record one conclusive check of the motor wires (detect_flower.sh); an
+    empty list means they are right (or there is no flower at all)."""
+    codes = [c for c in codes if _MOTOR_CODE.match(c)]
+    path = path or HARDWARE_FILE
+    now = now or now_iso()
+    with _locked(path):
+        record = load(path)
+        record["wiring"] = {"motor": codes, "motor_checked": now}
+        record = _ordered(record)
+        write_atomic(path, json.dumps(record, indent=2) + "\n")
+        _own_like_app(path)
+        return record
+
+
+def wiring_faults(record: dict) -> "list[str] | None":
+    """The wiring faults this unit knows of, [] for none, or None when it has
+    checked nothing yet."""
+    wiring = record.get("wiring") if isinstance(record.get("wiring"), dict) else {}
+    motor_known = "motor_checked" in wiring
+    sensor_known, model = sen6x_model(record)
+    if not motor_known and not sensor_known:
+        return None
+    faults = [c for c in wiring.get("motor", []) if isinstance(c, str) and _MOTOR_CODE.match(c)]
+    if sensor_known and model is None:
+        faults.append("sensor")
+    return faults
+
+
+def wiring_summary(record: "dict | None" = None) -> str:
+    """One short line for the check-in and MQTT: "ok", the fault codes joined
+    by commas ("IN4-open,sensor"), or "" when nothing has been checked."""
+    faults = wiring_faults(load() if record is None else record)
+    if faults is None:
+        return ""
+    return ",".join(faults) or "ok"
+
+
+def wiring_text(code: str) -> str:
+    """A fault code in words, for people at the flower."""
+    m = re.match(r"^(IN[1-4])-(open|power)$", code)
+    if m:
+        wire, how = m.groups()
+        pin = MOTOR_PINS[wire]
+        if how == "open":
+            return f"Motor wire {wire} is not on pin {pin}. Check it."
+        return f"A power wire is on pin {pin}. Only motor wire {wire} goes there."
+    if code == "sensor":
+        return "The air sensor is not answering. Check its four wires (pins 1, 3, 5 and 14)."
+    return code
+
+
 # ── Command line (shell scripts, systemd) ─────────────────────────────────────
 
 USAGE = """usage:
@@ -286,6 +362,8 @@ USAGE = """usage:
   hardware_record.py part NAME yes|no|unknown KIND
   hardware_record.py led                      status-light assumption, from the unit type
   hardware_record.py sen6x-model              print the SEN6x present (or "none")
+  hardware_record.py motor-wiring [CODE...]   record a motor-wire check (no codes: right)
+  hardware_record.py wiring                   print the wiring summary (ok / codes / empty)
   hardware_record.py show"""
 
 
@@ -309,6 +387,13 @@ def main(argv: "list[str]") -> int:
         update([led_observation()])
     elif cmd == "sen6x-model":
         print(sen6x_model(load())[1] or "none")
+    elif cmd == "motor-wiring":
+        set_motor_wiring(argv[1:])
+    elif cmd == "wiring":
+        record = load()
+        print(wiring_summary(record))
+        for code in wiring_faults(record) or []:
+            print(f"  {wiring_text(code)}")
     elif cmd == "show":
         print(json.dumps(load(), indent=2))
     else:

@@ -119,10 +119,12 @@ def upload_body(readings: list, firmware: str, uptime_s, setup_name: str = "") -
 
 
 def check_in_headers(device_id: str, token: str, unit_code: str,
-                     firmware: str = "", channel: str = "", hardware: str = "") -> dict:
+                     firmware: str = "", channel: str = "", hardware: str = "",
+                     wiring: str = "") -> dict:
     h = {"Authorization": f"Bearer {token}", "Content-Type": "application/json",
          "X-Device-Id": device_id, "X-Unit-Code": unit_code}
-    for name, value in (("X-Firmware", firmware), ("X-Channel", channel), ("X-Hardware", hardware)):
+    for name, value in (("X-Firmware", firmware), ("X-Channel", channel), ("X-Hardware", hardware),
+                        ("X-Wiring", wiring)):
         if value:
             h[name] = value
     return h
@@ -130,20 +132,24 @@ def check_in_headers(device_id: str, token: str, unit_code: str,
 
 def check_in(device_id: str, token: str, unit_code: str, have: int = 0,
              firmware: str = "", channel: str = "", hardware: str = "",
-             timeout: float = TIMEOUT_S, remote: str = "") -> "tuple[int, dict | None]":
+             timeout: float = TIMEOUT_S, remote: str = "",
+             wiring: str = "") -> "tuple[int, dict | None]":
     """POST unit-check-in. Returns (HTTP status, reply) — status 0 when Supabase
     could not be reached at all. 401: the token isn't this series' (or the series
     isn't active, or it is registered to another flower).
 
     remote: the flower's remote access (schoolair-remote status). "wanted" asks
-    for a one-off key, which comes back as reply["remote_key"]."""
+    for a one-off key, which comes back as reply["remote_key"].
+
+    wiring: hardware_record.wiring_summary(): "ok", fault codes such as
+    "IN4-open,sensor", or "" (not checked yet, left out)."""
     body = {"have": int(have)}
     if remote:
         body["remote"] = remote
     req = urllib.request.Request(
         CHECK_IN_URL, method="POST",
         data=json.dumps(body).encode(),
-        headers=check_in_headers(device_id, token, unit_code, firmware, channel, hardware))
+        headers=check_in_headers(device_id, token, unit_code, firmware, channel, hardware, wiring))
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             status, body = r.status, r.read()

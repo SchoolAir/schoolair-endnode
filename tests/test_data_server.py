@@ -111,6 +111,13 @@ def test_check_in_sends_the_contract(supabase):
     assert headers["X-Firmware"] == "2.3.46" and headers["X-Channel"] == "stable" and headers["X-Hardware"] == "flower"
 
 
+def test_check_in_reports_the_wiring_check_only_once_there_is_one(supabase):
+    ds.check_in(DEV, "tok", "26A14ABCDE", 2, wiring="IN4-open,sensor")
+    ds.check_in(DEV, "tok", "26A14ABCDE", 2)
+    assert supabase.seen[0][1]["X-Wiring"] == "IN4-open,sensor"
+    assert "X-Wiring" not in supabase.seen[1][1]
+
+
 def test_check_in_refused(supabase):
     supabase.answer = (401, {"error": "not recognised"})
     try:

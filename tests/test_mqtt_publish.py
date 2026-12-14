@@ -542,3 +542,30 @@ def test_end_to_end_school_opts_in_then_out(broker, tmp_path):
         proc.kill()
         out = proc.communicate(timeout=5)[0]
     assert "public broker 127.0.0.1" in out and "real-time data turned off: cleared" in out, out
+
+
+# ── wiring (hardware_record.py, "Wiring faults") ──────────────────────────────
+
+def test_the_wiring_check_goes_out_with_the_status(hardware_file):
+    assert "wiring" not in mp.status_values(ssid=None, wireless_text="", uptime_text="")   # not checked yet
+    import hardware_record as hr
+    hr.set_motor_wiring(["IN4-open"])
+    assert mp.status_values(ssid=None, wireless_text="", uptime_text="")["wiring"] == "IN4-open"
+    assert mp.status_values(ssid=None, wireless_text="", uptime_text="", wiring="ok") == {"wiring": "ok"}
+
+
+def test_wiring_is_a_diagnostic_text_sensor_in_home_assistant():
+    cfg = json.loads(dict(mp.discovery_messages(["wiring"], "ABCDE12345", "b", {}, "homeassistant"))[
+        "homeassistant/sensor/schoolair_ABCDE12345/wiring/config"])
+    assert cfg["entity_category"] == "diagnostic" and "state_class" not in cfg
+
+
+def test_a_flower_kept_still_by_a_wiring_fault_says_so(tmp_path, monkeypatch):
+    cal = tmp_path / "calibration.json"
+    cal.write_text(json.dumps({"current_position_mm": 7.5, "position_state": "known"}))
+    fault = tmp_path / "fault"
+    monkeypatch.setattr(mp, "WIRING_FAULT", str(fault))
+    assert mp.flower_status(str(cal), service="inactive")["flower_state"] == "stopped"
+    fault.write_text("IN4-open\n")
+    assert mp.flower_status(str(cal), service="inactive")["flower_state"] == "wiring fault"
+    assert mp.flower_status(str(cal), service="active")["flower_state"] == "known"

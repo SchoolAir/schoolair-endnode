@@ -28,28 +28,34 @@ PINS = ("17", "27", "22", "23")
 
 def _detect(tmp_path, levels: dict | None, marker_exists: bool = False,
             flower_running: bool = False, outputs: tuple = ()):
-    """Run detect_flower.sh with a fake pinctrl. `levels` maps a pin to what it
-    reads with the pull-up on ("lo"/"hi"); None means no pinctrl at all."""
+    """Run detect_flower.sh with a fake pinctrl. `levels` maps a pin to what is
+    on it: "lo" the driver board (low with either pull), "hi" nothing (follows
+    the pull: high with the pull-up), "power" a power wire (high with either
+    pull). None means no pinctrl at all."""
     marker = tmp_path / "schoolair-flower-fitted"
     if marker_exists:
         marker.touch()
     systemctl = tmp_path / "systemctl"
     systemctl.write_text(f"#!/bin/sh\nexit {0 if flower_running else 3}\n")
     systemctl.chmod(0o755)
-    env = {**os.environ, "FLOWER_MARKER": str(marker), "SYSTEMCTL": str(systemctl)}
+    env = {**os.environ, "FLOWER_MARKER": str(marker), "SYSTEMCTL": str(systemctl),
+           "WIRING_FAULT": str(tmp_path / "wiring-fault")}
     if levels is None:
         env["PINCTRL"] = str(tmp_path / "no-such-pinctrl")
     else:
         cases = "".join(
-            f'  {p}) mode={"output" if p in outputs else "input"}; level={lv} ;;\n'
+            f'  {p}) mode={"output" if p in outputs else "input"}; wire={lv} ;;\n'
             for p, lv in levels.items())
         fake = tmp_path / "pinctrl"
         fake.write_text(
             "#!/bin/sh\n"
             f'echo "$@" >> "{tmp_path}/calls"\n'
+            f'[ "$1" = set ] && {{ echo "$4" > "{tmp_path}/pull$2"; exit 0; }}\n'
             '[ "$1" = get ] || exit 0\n'
+            f'pull=$(cat "{tmp_path}/pull$2" 2>/dev/null || echo pd)\n'
             'case "$2" in\n' + cases + "esac\n"
-            'echo "$2: ip    pu | $level // GPIO$2 = $mode"\n')
+            'case "$wire" in lo) level=lo ;; power) level=hi ;; *) [ "$pull" = pu ] && level=hi || level=lo ;; esac\n'
+            'echo "$2: ip    $pull | $level // GPIO$2 = $mode"\n')
         fake.chmod(0o755)
         env["PINCTRL"] = str(fake)
     r = subprocess.run(["bash", str(ROOT / "detect_flower.sh")], env=env,
@@ -82,9 +88,12 @@ def test_each_answer_goes_to_the_hardware_record(tmp_path, hardware_file):
     assert gone["present"] is False and gone["last_seen"] == first["last_seen"] and "missing_since" in gone
 
 
-def test_an_unknown_answer_leaves_the_record_alone(tmp_path, hardware_file):
+def test_an_unknown_answer_leaves_the_flower_entry_alone(tmp_path, hardware_file):
+    """A loose wire says nothing about whether a flower is fitted; it is
+    recorded only as a wiring fault."""
     _detect(tmp_path, {**dict.fromkeys(PINS, "lo"), "22": "hi"})
-    assert not hardware_file.exists()
+    record = json.loads(hardware_file.read_text())
+    assert "flower" not in record.get("parts", {}) and record["wiring"]["motor"] == ["IN3-open"]
 
 
 def test_no_jumper_pin_is_read(tmp_path):
@@ -99,6 +108,55 @@ def test_a_loose_wire_is_reported_and_changes_nothing(tmp_path):
     assert (rc, marked) == (2, False)
     assert "GPIO22" in out
     assert _detect(tmp_path, levels, marker_exists=True)[:2] == (0, True)
+
+
+# ── wiring faults (Martin, 2026-12-14: APV8D's IN4 sat on pin 17) ─────────────
+
+def _fault(tmp_path):
+    f = tmp_path / "wiring-fault"
+    return f.read_text().split() if f.exists() else None
+
+
+def test_a_motor_wire_off_its_pin_is_a_wiring_fault_named_by_the_driver_input(tmp_path, hardware_file):
+    """IN4 (GPIO23, pin 16) not on the board: the flower must not move."""
+    _detect(tmp_path, {**dict.fromkeys(PINS, "lo"), "23": "hi"}, marker_exists=True)
+    assert _fault(tmp_path) == ["IN4-open"]
+    record = json.loads(hardware_file.read_text())
+    assert record["wiring"]["motor"] == ["IN4-open"]
+
+
+def test_a_power_wire_on_a_motor_pin_is_a_wiring_fault(tmp_path, hardware_file):
+    rc, marked, _, out = _detect(tmp_path, {**dict.fromkeys(PINS, "lo"), "27": "power"})
+    assert _fault(tmp_path) == ["IN2-power"]
+    assert "power wire" in out
+    assert json.loads(hardware_file.read_text())["wiring"]["motor"] == ["IN2-power"]
+
+
+def test_right_wires_clear_an_earlier_fault(tmp_path, hardware_file):
+    _detect(tmp_path, {**dict.fromkeys(PINS, "lo"), "17": "hi"}, marker_exists=True)
+    assert _fault(tmp_path) == ["IN1-open"]
+    rc, marked, _, _ = _detect(tmp_path, dict.fromkeys(PINS, "lo"))
+    assert (rc, marked) == (0, True)
+    assert _fault(tmp_path) is None
+    assert json.loads(hardware_file.read_text())["wiring"]["motor"] == []
+
+
+def test_no_flower_at_all_is_not_a_wiring_fault(tmp_path, hardware_file):
+    assert _detect(tmp_path, dict.fromkeys(PINS, "hi"))[:2] == (1, False)
+    assert _fault(tmp_path) is None
+    assert json.loads(hardware_file.read_text())["wiring"]["motor"] == []
+
+
+def test_pins_in_use_leave_an_earlier_fault_as_it_was(tmp_path):
+    (tmp_path / "wiring-fault").write_text("IN3-open\n")
+    _detect(tmp_path, dict.fromkeys(PINS, "lo"), marker_exists=True, flower_running=True)
+    assert _fault(tmp_path) == ["IN3-open"]
+
+
+def test_the_flower_does_not_start_on_a_wiring_fault():
+    conf = (ROOT / "deploy" / "schoolair-flower-fitted.conf").read_text()
+    assert "ConditionPathExists=!/run/schoolair-motor-wiring-fault" in conf
+    assert 'WIRING_FAULT:-/run/schoolair-motor-wiring-fault' in (ROOT / "detect_flower.sh").read_text()
 
 
 def test_pins_are_not_touched_while_the_flower_service_runs(tmp_path):

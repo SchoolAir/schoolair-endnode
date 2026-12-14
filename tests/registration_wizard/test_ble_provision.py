@@ -258,6 +258,16 @@ async def test_idle_status_carries_the_10_character_unit_id(prov, monkeypatch):
     assert "unit" not in _status(prov)
 
 
+async def test_idle_status_carries_the_wiring_check_once_there_is_one(prov, hardware_file):
+    """The install page tells the kids which wire to check."""
+    import hardware_record
+    prov._idle_status()
+    assert "wiring" not in _status(prov)
+    hardware_record.set_motor_wiring(["IN4-open"])
+    prov._idle_status()
+    assert _status(prov)["wiring"] == "IN4-open"
+
+
 async def test_start_with_the_hotspot_up_reports_no_network(backend, started, monkeypatch):
     monkeypatch.setattr(ble_provision, "_detect_sensor", AsyncMock(return_value=None))
     monkeypatch.setattr(ble_provision.backend, "_current_wifi", AsyncMock(return_value=("", "")))
