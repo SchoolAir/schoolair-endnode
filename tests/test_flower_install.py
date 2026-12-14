@@ -191,15 +191,31 @@ def _redetect(tmp_path, *args, unit="indoor", flower_running=True, detect_rc=0):
         f'[ "$1" = is-active ] && exit {0 if flower_running else 3}\n'
         "exit 0\n")
     systemctl.chmod(0o755)
+    pinctrl = tmp_path / "pinctrl"
+    pinctrl.write_text(f'#!/bin/sh\necho "pinctrl $@" >> "{tmp_path}/log"\n')
+    pinctrl.chmod(0o755)
     (tmp_path / "unit-type").write_text(unit)
     done = tmp_path / "lib" / "redetect-done"
     env = {**os.environ, "SCHOOLAIR_DIR": str(sa), "DONE_FILE": str(done),
            "UNIT_TYPE_FILE": str(tmp_path / "unit-type"), "SYSTEMCTL": str(systemctl),
-           "FLOWER_MOVING_FLAG": str(tmp_path / "moving")}
+           "FLOWER_MOVING_FLAG": str(tmp_path / "moving"), "PINCTRL": str(pinctrl)}
     r = subprocess.run(["bash", str(ROOT / "schoolair-redetect"), *args], env=env,
                        capture_output=True, text=True, timeout=10)
     log = (tmp_path / "log").read_text().splitlines() if (tmp_path / "log").exists() else []
     return r.returncode, log, done.read_text().strip() if done.exists() else None
+
+
+def test_redetect_hands_the_stopped_flowers_pins_back_as_inputs_before_probing(tmp_path):
+    """A stopped flower leaves its pins as outputs, which detect_flower.sh won't
+    probe (APV8D, 2026-12-14)."""
+    log = _redetect(tmp_path)[1]
+    stop = log.index("stop schoolair-flower.service")
+    freed = [i for i, line in enumerate(log) if line.startswith("pinctrl set") and line.endswith("ip pd")]
+    assert len(freed) == 4 and stop < min(freed) and max(freed) < log.index("detect")
+
+
+def test_redetect_leaves_the_pins_alone_when_no_flower_ran(tmp_path):
+    assert not any(l.startswith("pinctrl") for l in _redetect(tmp_path, flower_running=False)[1])
 
 
 def test_redetect_frees_the_pins_probes_then_restarts_the_flower(tmp_path):

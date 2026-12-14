@@ -106,10 +106,13 @@ def _firmware_version() -> str:
 async def _detect_sensor() -> "str | None":
     """"SEN63C", "SEN65" or None (no SEN6x answering), from the hardware
     record (hardware_record.py: checked at every boot and kept current by the
-    telemetry service). A unit without one yet (older install) is checked now,
-    and the answer recorded."""
+    telemetry service). When the record has no sensor (none yet, or "none
+    answering"), the sensor is checked now and the answer recorded: right
+    after a power-cycle the record can still hold the old "none" until the
+    boot check rewrites it, and the setup page's sensor diagnostics re-read
+    this after the kids re-plug the wires (registration-agent, 2026-12-14)."""
     known, model = hardware_record.sen6x_model(hardware_record.load())
-    if known:
+    if known and model:
         return model
     def check():
         model, conclusive = hardware_record.check_sen6x()
