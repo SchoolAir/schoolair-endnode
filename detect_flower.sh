@@ -16,6 +16,12 @@
 #   all four hi → nothing there: removes the marker
 #   mixed       → a loose or missing jumper wire: leaves the marker alone and
 #                 says which pins
+#   high even with the pull-down → a power wire on a motor pin
+# A wiring fault (mixed, or a power wire) also goes to the hardware record
+# ("wiring", reported at check-in, over MQTT and to the setup page) and to
+# WIRING_FAULT (/run/schoolair-motor-wiring-fault), which keeps the flower
+# service from starting: a motor on the wrong wires grinds, turns one way
+# only and can push the carriage off its rod. A right answer removes it.
 #
 # Never probes pins in use: while schoolair-flower.service runs it holds them
 # as outputs, and turning one into an input mid-move would lose the position.
@@ -38,6 +44,7 @@ FLOWER_PINS="${FLOWER_PINS:-17 27 22 23}"
 FLOWER_MARKER="${FLOWER_MARKER:-/etc/schoolair-flower-fitted}"
 PINCTRL="${PINCTRL:-pinctrl}"
 SYSTEMCTL="${SYSTEMCTL:-systemctl}"
+WIRING_FAULT="${WIRING_FAULT:-/run/schoolair-motor-wiring-fault}"
 HW_RECORD="${HW_RECORD:-$(dirname "$(readlink -f "$0")")/hardware_record.py}"
 log() { echo "[detect_flower] $*"; }
 record() { [ -f "$HW_RECORD" ] && python3 "$HW_RECORD" part flower "$1" flower >/dev/null 2>&1; true; }
@@ -63,18 +70,44 @@ for p in $FLOWER_PINS; do
     fi
 done
 
-lo=""; hi=""
+lo=""; hi=""; power=""
 for p in $FLOWER_PINS; do
+    "$PINCTRL" set "$p" ip pd    # pull-down first: high even now = a power wire on it
+    sleep 0.05
+    level_pd="$("$PINCTRL" get "$p" | sed -nE 's/.*\| *(lo|hi).*/\1/p')"
     "$PINCTRL" set "$p" ip pu    # input, pull-up: floats high without the board
     sleep 0.05
     level="$("$PINCTRL" get "$p" | sed -nE 's/.*\| *(lo|hi).*/\1/p')"
     "$PINCTRL" set "$p" ip pd    # back to the power-on state
+    case "$level_pd" in lo|hi) ;; *) log "could not read GPIO${p}"; keep_marker ;; esac
+    if [ "$level_pd" = hi ]; then power="$power $p"; continue; fi
     case "$level" in
         lo) lo="$lo $p" ;;
         hi) hi="$hi $p" ;;
         *)  log "could not read GPIO${p}"; keep_marker ;;
     esac
 done
+
+# Wiring faults by the driver's names (IN1..IN4 = the pins in FLOWER_PINS order)
+# for the hardware record and WIRING_FAULT, which keeps the flower from moving
+# (the drop-in's condition) until the wires are right: a motor on three wires
+# grinds or turns one way only, and can push the carriage off.
+in_name() { local i=1 q; for q in $FLOWER_PINS; do [ "$q" = "$1" ] && { echo "IN$i"; return; }; i=$((i+1)); done; }
+faults=""
+for p in $power; do faults="$faults $(in_name "$p")-power"; done
+if [ -n "$lo" ]; then for p in $hi; do faults="$faults $(in_name "$p")-open"; done; fi
+faults="${faults# }"
+wiring() { [ -f "$HW_RECORD" ] && python3 "$HW_RECORD" motor-wiring "$@" >/dev/null 2>&1; true; }
+if [ -n "$faults" ]; then
+    echo "$faults" > "$WIRING_FAULT"
+    wiring $faults
+    log "WIRING FAULT: $faults — the flower stays still until this is fixed and the unit restarts"
+    [ -n "$power" ] && log "WARNING: GPIO${power# } read high with the pull-down on: a power wire is on a motor pin"
+    [ -n "$power" ] && [ -z "$lo" ] && [ -z "$hi" ] && keep_marker
+else
+    rm -f "$WIRING_FAULT"
+    wiring
+fi
 
 if [ -z "$hi" ]; then
     touch "$FLOWER_MARKER"

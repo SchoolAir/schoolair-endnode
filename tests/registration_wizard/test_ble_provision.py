@@ -258,6 +258,16 @@ async def test_idle_status_carries_the_10_character_unit_id(prov, monkeypatch):
     assert "unit" not in _status(prov)
 
 
+async def test_idle_status_carries_the_wiring_check_once_there_is_one(prov, hardware_file):
+    """The install page tells the kids which wire to check."""
+    import hardware_record
+    prov._idle_status()
+    assert "wiring" not in _status(prov)
+    hardware_record.set_motor_wiring(["IN4-open"])
+    prov._idle_status()
+    assert _status(prov)["wiring"] == "IN4-open"
+
+
 async def test_start_with_the_hotspot_up_reports_no_network(backend, started, monkeypatch):
     monkeypatch.setattr(ble_provision, "_detect_sensor", AsyncMock(return_value=None))
     monkeypatch.setattr(ble_provision.backend, "_current_wifi", AsyncMock(return_value=("", "")))
@@ -271,9 +281,20 @@ async def test_detect_sensor_reads_the_hardware_record(monkeypatch):
     monkeypatch.setattr(hr, "check_sen6x", check)
     hr.update(hr.sen6x_observations("SEN65"))
     assert await ble_provision._detect_sensor() == "SEN65"
-    hr.update(hr.sen6x_observations(None))          # unplugged since
-    assert await ble_provision._detect_sensor() is None
     check.assert_not_called()                       # the record answered
+
+
+async def test_a_recorded_none_is_checked_again_live(monkeypatch):
+    """The record's "none" can be stale (just re-plugged, boot check not yet
+    run): the setup page's diagnostics must see the sensor as it is now."""
+    hr = ble_provision.hardware_record
+    hr.update(hr.sen6x_observations(None))
+    monkeypatch.setattr(hr, "check_sen6x", MagicMock(return_value=("SEN63C", True)))
+    assert await ble_provision._detect_sensor() == "SEN63C"
+    assert hr.sen6x_model(hr.load()) == (True, "SEN63C")
+    monkeypatch.setattr(hr, "check_sen6x", MagicMock(return_value=(None, True)))
+    hr.update(hr.sen6x_observations(None))
+    assert await ble_provision._detect_sensor() is None
 
 
 async def test_detect_sensor_checks_and_records_when_the_record_has_none(monkeypatch):

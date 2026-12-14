@@ -218,3 +218,58 @@ def test_the_boot_check_looks_for_the_flower_of_a_unit_that_just_got_its_type():
     assert post.index("detect_flower.sh") < post.index("systemctl start --no-block")
     for unit in ("schoolair-pigpio-setup.service", "schoolair-led.service", "schoolair-flower.service"):
         assert unit in post
+
+
+# ── wiring faults ─────────────────────────────────────────────────────────────
+
+def _sensor(record_path, model):
+    hr.update(hr.sen6x_observations(model), path=str(record_path))
+
+
+def test_wiring_is_unknown_until_something_was_checked():
+    assert hr.wiring_faults({}) is None and hr.wiring_summary({}) == ""
+
+
+def test_wiring_ok_and_faults(tmp_path):
+    path = tmp_path / "hw.json"
+    _sensor(path, "SEN63C")
+    hr.set_motor_wiring([], path=str(path))
+    assert hr.wiring_summary(hr.load(str(path))) == "ok"
+    hr.set_motor_wiring(["IN4-open", "junk", "IN2-power"], path=str(path))
+    assert hr.wiring_faults(hr.load(str(path))) == ["IN4-open", "IN2-power"]
+    _sensor(path, None)                                     # sensor stops answering
+    assert hr.wiring_summary(hr.load(str(path))) == "IN4-open,IN2-power,sensor"
+
+
+def test_a_unit_without_a_flower_check_still_reports_its_sensor(tmp_path):
+    path = tmp_path / "hw.json"
+    _sensor(path, None)
+    assert hr.wiring_summary(hr.load(str(path))) == "sensor"
+    _sensor(path, "SEN65")
+    assert hr.wiring_summary(hr.load(str(path))) == "ok"
+
+
+def test_the_motor_check_keeps_the_rest_of_the_record(tmp_path):
+    path = tmp_path / "hw.json"
+    _sensor(path, "SEN63C")
+    hr.set_motor_wiring(["IN1-open"], path=str(path))
+    assert hr.load(str(path))["parts"]["SEN63C"]["present"] is True
+
+
+@pytest.mark.parametrize("code, words", [
+    ("IN4-open", "Motor wire IN4 is not on pin 16"),
+    ("IN1-power", "A power wire is on pin 11"),
+    ("sensor", "air sensor is not answering"),
+])
+def test_wiring_text(code, words):
+    assert words in hr.wiring_text(code)
+
+
+def test_cli_wiring(hardware_file):
+    run = lambda *a: subprocess.run([sys.executable, str(Path(hr.__file__)), *a],
+                                    capture_output=True, text=True, timeout=10)
+    assert run("motor-wiring", "IN3-open").returncode == 0
+    out = run("wiring").stdout
+    assert out.splitlines()[0] == "IN3-open" and "pin 15" in out
+    run("motor-wiring")
+    assert run("wiring").stdout.strip() == "ok"

@@ -213,7 +213,23 @@ setup serve every model. Nothing is configured by hand, and no jumpers are used.
 on, a pin wired to the board reads low (about 0.7 V, too little to move the
 motor) and an open pin reads high. If all four read low, the marker is created.
 If all four read high, it is removed. A mix means a loose jumper wire: the
-script logs which pins and leaves the marker as it was. The motor itself, behind
+script logs which pins and leaves the marker as it was. Each pin is read with
+the pull-down first: high even then means a power wire is on it.
+
+**Wiring faults.** A mix or a power wire is a wiring fault, named by the
+driver input and its header pin (`IN4-open`: motor wire IN4 is not on pin 16;
+`IN2-power`: a power wire is on pin 13). It keeps the flower still: the
+service's drop-in won't start it while `/run/schoolair-motor-wiring-fault`
+exists, because a motor on the wrong wires grinds, turns one way only and can
+push the carriage off (APV8D, 2026-12-13). A check with the wires right removes
+the file; restart the unit (or run `sudo schoolair-redetect`) after fixing them.
+No SEN6x answering is the fault `sensor`. The faults go into the hardware
+record (`"wiring"`) and out with every check-in (`X-Wiring`: `ok`, the codes
+comma-separated, or nothing before the first check), on MQTT (`wiring`, and
+`flower_state` = `wiring fault`) and to the Bluetooth setup page (`wiring` in
+the status). `hardware_record.py wiring` prints them in words. What the unit
+can't tell: motor wires in reverse order (the motor turns backwards; only a
+person watching the first move can see it). The motor itself, behind
 the board's socket, can't be seen. The pins are never probed while the flower
 service holds them (it drives them as outputs, and an input mid-move would lose
 the position). The old GPIO26 strap is no longer read.

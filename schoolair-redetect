@@ -21,6 +21,8 @@ SCHOOLAIR_DIR="${SCHOOLAIR_DIR:-/home/admin/schoolair}"
 DONE_FILE="${DONE_FILE:-/var/lib/schoolair-redetect-done}"
 UNIT_TYPE_FILE="${UNIT_TYPE_FILE:-/etc/schoolair-unit-type}"
 SYSTEMCTL="${SYSTEMCTL:-systemctl}"
+PINCTRL="${PINCTRL:-pinctrl}"
+FLOWER_PINS="${FLOWER_PINS:-17 27 22 23}"
 FLOWER_MOVING_FLAG="${FLOWER_MOVING_FLAG:-/run/schoolair-flower/moving}"
 log() { echo "[schoolair-redetect] $*"; }
 
@@ -47,6 +49,11 @@ if grep -qs indoor "$UNIT_TYPE_FILE"; then
     if "$SYSTEMCTL" is-active --quiet schoolair-flower.service 2>/dev/null; then
         was_running=1
         "$SYSTEMCTL" stop schoolair-flower.service
+        # The stopped service leaves its pins as outputs (driven low), which
+        # detect_flower.sh rightly won't probe. They are ours now: back to the
+        # power-on state (input, pull-down: the motor stays off), as at boot.
+        # Found on APV8D, 2026-12-14: without this the probe never ran.
+        for p in $FLOWER_PINS; do "$PINCTRL" set "$p" ip pd 2>/dev/null || true; done
     fi
     bash "${SCHOOLAIR_DIR}/detect_flower.sh"
     flower=$?

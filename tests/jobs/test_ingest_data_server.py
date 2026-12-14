@@ -110,6 +110,18 @@ async def test_check_in_applies_a_new_config_once(creds, monkeypatch):
     handle.assert_awaited_once()
 
 
+async def test_check_in_carries_the_wiring_check(creds, monkeypatch, hardware_file):
+    import hardware_record
+    kw = []
+    monkeypatch.setattr(ingest.data_server, "check_in", lambda *a, **k: kw.append(k) or (200, {"config_version": 0, "unchanged": True}))
+    monkeypatch.setattr(ingest, "_handle_response", AsyncMock())
+    await ingest._check_in_once()
+    assert kw[0]["wiring"] == ""                              # nothing checked yet
+    hardware_record.set_motor_wiring(["IN4-open"])
+    await ingest._check_in_once()
+    assert kw[1]["wiring"] == "IN4-open"
+
+
 async def test_a_config_for_another_series_is_not_remembered(creds, monkeypatch):
     (creds / "check-in.json").write_text(json.dumps({"device_id": "other", "config_version": 9}))
     assert ingest._load_config_version() == 0

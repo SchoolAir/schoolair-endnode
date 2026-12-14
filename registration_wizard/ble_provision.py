@@ -106,10 +106,13 @@ def _firmware_version() -> str:
 async def _detect_sensor() -> "str | None":
     """"SEN63C", "SEN65" or None (no SEN6x answering), from the hardware
     record (hardware_record.py: checked at every boot and kept current by the
-    telemetry service). A unit without one yet (older install) is checked now,
-    and the answer recorded."""
+    telemetry service). When the record has no sensor (none yet, or "none
+    answering"), the sensor is checked now and the answer recorded: right
+    after a power-cycle the record can still hold the old "none" until the
+    boot check rewrites it, and the setup page's sensor diagnostics re-read
+    this after the kids re-plug the wires (registration-agent, 2026-12-14)."""
     known, model = hardware_record.sen6x_model(hardware_record.load())
-    if known:
+    if known and model:
         return model
     def check():
         model, conclusive = hardware_record.check_sen6x()
@@ -120,6 +123,16 @@ async def _detect_sensor() -> "str | None":
     except OSError as e:
         log(f"could not check the sensor: {e}")
         return None
+
+
+def _wiring() -> str:
+    """The wiring check's summary for the setup page: "ok", fault codes such as
+    "IN4-open,sensor", or "" (not checked yet)."""
+    try:
+        return hardware_record.wiring_summary()
+    except Exception as e:
+        log(f"could not read the wiring check: {e}")
+        return ""
 
 
 def _hardware_model() -> str:
@@ -342,6 +355,9 @@ class Provisioner:
     def _idle_status(self) -> None:
         # creds 2: takes {device_id, token} from the install page (data_server.py)
         about = {"sensor": self.sensor, "wifi": self.wifi, "creds": ble_flow.CREDS_VERSION}
+        wiring = _wiring()
+        if wiring:
+            about["wiring"] = wiring     # "ok" or fault codes (hardware_record.py, "Wiring faults")
         if UNIT_ID:
             about["unit"] = UNIT_ID      # the install page saves it (flower_stock.unit_code)
         if self.registered_as is None:
