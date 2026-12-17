@@ -6,6 +6,7 @@ A flower registered the old way (NEW_AUTH_TOKEN) is unchanged.
 """
 
 import json
+import os
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -278,3 +279,99 @@ async def test_offline_is_reported_as_such(creds, helper, monkeypatch):
     monkeypatch.setattr(ingest.data_server, "check_in", lambda *a, **k: sent.append(k) or (200, {"unchanged": True}))
     await ingest._check_in_once()
     assert sent[0]["remote"] == "offline"
+
+
+# ── the flower's position in the check-in (tag page) ─────────────────────────
+
+@pytest.fixture
+def flower_cal(monkeypatch, tmp_path):
+    """A calibration.json the way the flower writes it, and a running service."""
+    import mqtt_publish
+    cal = tmp_path / "calibration.json"
+    monkeypatch.setattr(mqtt_publish, "FLOWER_CAL", str(cal))
+    monkeypatch.setattr(mqtt_publish, "WIRING_FAULT", str(tmp_path / "no-fault"))
+    monkeypatch.setattr(mqtt_publish, "flower_service_state", lambda: "active")
+
+    def write(state="known", mm=64.12, activity=None, mtime=1797498000):   # 2026-12-17T09:00:00Z
+        d = {"position_state": state, "current_position_mm": mm}
+        if activity:
+            d["activity"] = activity
+        cal.write_text(json.dumps(d))
+        os.utime(cal, (mtime, mtime))
+    return write
+
+
+def test_flower_at_rest(flower_cal):
+    flower_cal()
+    assert ingest._flower() == {"state": "known", "height_mm": 64.1, "activity": "",
+                                "moved_at": "2026-12-17T09:00:00+00:00"}
+
+
+def test_flower_moving_has_no_rest_time(flower_cal):
+    flower_cal(state="moving", activity="homing")
+    assert ingest._flower() == {"state": "moving", "activity": "homing"}
+
+
+def test_flower_stopped_service(flower_cal, monkeypatch):
+    import mqtt_publish
+    flower_cal()
+    monkeypatch.setattr(mqtt_publish, "flower_service_state", lambda: "failed")
+    f = ingest._flower()
+    assert f["state"] == "failed" and f["activity"] == "" and f["height_mm"] == 64.1
+
+
+def test_no_flower_no_fields(monkeypatch, tmp_path):
+    import mqtt_publish
+    monkeypatch.setattr(mqtt_publish, "FLOWER_CAL", str(tmp_path / "none.json"))
+    assert ingest._flower() == {}
+
+
+async def test_check_in_carries_the_flower(creds, monkeypatch, flower_cal):
+    kw = []
+    monkeypatch.setattr(ingest.data_server, "check_in", lambda *a, **k: kw.append(k) or (200, {"config_version": 0, "unchanged": True}))
+    monkeypatch.setattr(ingest, "_handle_response", AsyncMock())
+    flower_cal()
+    await ingest._check_in_once()
+    assert kw[0]["flower"]["height_mm"] == 64.1 and kw[0]["flower"]["moved_at"]
+
+
+@pytest.mark.parametrize("before,now,send", [
+    ({"state": "moving", "activity": "nod"}, {"state": "known", "activity": ""}, True),     # came to rest
+    ({"state": "known", "activity": ""}, {"state": "known", "activity": ""}, False),        # still at rest
+    ({"state": "known", "activity": ""}, {"state": "moving", "activity": "moving"}, False), # set off
+    ({"state": "known", "activity": ""}, {"state": "failed", "activity": ""}, True),        # service failed
+    ({"state": "known", "activity": ""}, {"state": "wiring fault", "activity": ""}, True),
+    ({"state": "known", "activity": ""}, {}, False),                                        # file gone
+])
+def test_when_the_flower_watch_checks_in(before, now, send):
+    assert ingest._flower_settled(before, now) is send
+
+
+async def test_flower_watch_checks_in_once_a_minute_at_most(monkeypatch):
+    """At rest 20 s after the last check-in: it waits out the minute, then sends
+    one; standing still after that sends nothing more."""
+    class Done(BaseException):          # not an Exception: the loop's guard lets it through
+        pass
+    states = iter([{"state": "moving", "activity": "nod"},     # at start
+                   {"state": "known", "activity": ""},         # comes to rest -> check in
+                   {"state": "known", "activity": ""},         # read again after the check-in
+                   {"state": "known", "activity": ""}])        # still at rest -> nothing
+    monkeypatch.setattr(ingest, "_flower", lambda: next(states))
+    slept, sent = [], []
+
+    async def fake_sleep(s):
+        slept.append(s)
+        if len(slept) > 3:
+            raise Done()
+
+    async def fake_check_in():
+        sent.append(1)
+        return 200
+    monkeypatch.setattr(ingest.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(ingest, "_check_in_once", fake_check_in)
+    monkeypatch.setattr(ingest._time_mod, "monotonic", lambda: 1000.0)
+    monkeypatch.setattr(ingest, "_last_check_in", 980.0)   # a check-in 20 s ago
+    with pytest.raises(Done):
+        await ingest._flower_watch_loop()
+    assert sent == [1]
+    assert slept == [ingest.FLOWER_WATCH_S, 40.0, ingest.FLOWER_WATCH_S, ingest.FLOWER_WATCH_S]

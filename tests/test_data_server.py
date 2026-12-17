@@ -136,3 +136,11 @@ def test_check_in_asks_for_remote_access_only_when_told(supabase):
     ds.check_in(DEV, "tok", "26A14ABCDE", 2)
     assert supabase.seen[0][2] == {"have": 2, "remote": "wanted"}
     assert supabase.seen[1][2] == {"have": 2}
+
+
+def test_check_in_carries_the_flower_only_when_there_is_one(supabase):
+    flower = {"state": "known", "height_mm": 64.1, "activity": "", "moved_at": "2026-12-17T09:00:00+00:00"}
+    ds.check_in(DEV, "tok", "26A14ABCDE", 2, flower=flower)
+    ds.check_in(DEV, "tok", "26A14ABCDE", 2, flower={})
+    assert supabase.seen[0][2] == {"have": 2, "flower": flower}
+    assert supabase.seen[1][2] == {"have": 2}

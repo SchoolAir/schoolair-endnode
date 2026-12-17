@@ -116,7 +116,7 @@ def _confirm_update_if_pending() -> None:
     except OSError as e:
         print(f"[OTA] Warning: could not clear pending-update marker: {e}")
 
-VERSION = "2.3.52"
+VERSION = "2.3.53"
 
 
 def _version_tuple(v: str) -> tuple[int, ...]:
@@ -575,9 +575,20 @@ def _save_config_version(version: int) -> None:
 async def _check_in_once() -> int:
     """One unit-check-in (data_server.py). A new config is applied whole, through
     the same handlers the old server's replies used. Returns the HTTP status
-    (0: Supabase not reached)."""
+    (0: Supabase not reached). One at a time: the timer and the flower watch
+    (below) may both want one."""
+    global _check_in_lock
+    if _check_in_lock is None:
+        _check_in_lock = asyncio.Lock()
+    async with _check_in_lock:
+        return await _check_in_now()
+
+
+async def _check_in_now() -> int:
+    global _last_check_in
     if _identity_locked or not _data_mode():
         return 0
+    _last_check_in = _time_mod.monotonic()
     unit = device_identity.unit_id()
     if not unit:
         print("[check-in] this Pi's unit code is unknown — cannot check in")
@@ -588,7 +599,7 @@ async def _check_in_once() -> int:
     status, reply = await loop.run_in_executor(None, lambda: data_server.check_in(
         _device_id(), _upload_token(), unit, have,
         firmware=VERSION, channel=_channel(), hardware=_hardware(), remote=remote,
-        wiring=_wiring()))
+        wiring=_wiring(), flower=_flower()))
     if status == 401:
         print("[check-in] refused (401): this flower's registration is no longer accepted")
         return status
@@ -691,6 +702,67 @@ async def _remote_switch(on: bool) -> None:
     rc, out = await _remote("on" if on else "off")
     if out:
         print(out[-500:])
+
+
+# ── The flower's position in the check-in (tag page; Martin, 2026-12-17) ─────
+# Every check-in says where the stem is, and the flower watch below sends an
+# extra one as soon as the stem comes to rest or the flower's state changes,
+# so the tag page's "Last moved" is fresh without waiting for the timer.
+
+FLOWER_WATCH_S = 10          # how often calibration.json is looked at
+FLOWER_CHECK_IN_GAP_S = 60   # at most one extra check-in a minute
+_check_in_lock: "asyncio.Lock | None" = None
+_last_check_in = 0.0         # monotonic time of the last check-in sent
+
+
+def _flower() -> dict:
+    """{"state", "height_mm", "activity", "moved_at"} for the check-in, from the
+    same reading as MQTT's flower topics (mqtt_publish.flower_status), or {} on
+    a Pi without a flower. moved_at is when the stem last came to rest: the
+    flower rewrites calibration.json on every move and again when it stops, so
+    while it stands still the file's time is that moment (UTC, ISO). Never lets
+    a bad file stop a check-in."""
+    try:
+        import mqtt_publish
+        st = mqtt_publish.flower_status(mqtt_publish.FLOWER_CAL, mqtt_publish.flower_service_state)
+        if not st:
+            return {}
+        out = {"state": st.get("flower_state", ""), "activity": st.get("flower_activity", "")}
+        if "flower_height" in st:
+            out["height_mm"] = st["flower_height"]
+        if not out["activity"]:
+            mtime = os.path.getmtime(mqtt_publish.FLOWER_CAL)
+            out["moved_at"] = datetime.fromtimestamp(mtime, timezone.utc).isoformat(timespec="seconds")
+        return out
+    except Exception:
+        return {}
+
+
+def _flower_settled(before: dict, now: dict) -> bool:
+    """True when the flower has something new to tell while standing still: it
+    just came to rest, or its state changed (stopped, wiring fault, unknown)."""
+    if not now or now.get("activity"):
+        return False
+    return (before.get("state"), bool(before.get("activity"))) != (now.get("state"), False)
+
+
+async def _flower_watch_loop() -> None:
+    """An extra check-in when the stem comes to rest, at most one a minute (a
+    rest inside the minute waits for the minute, then sends the latest)."""
+    before = _flower()
+    while True:
+        await asyncio.sleep(FLOWER_WATCH_S)
+        try:
+            now = _flower()
+            if _flower_settled(before, now):
+                wait = _last_check_in + FLOWER_CHECK_IN_GAP_S - _time_mod.monotonic()
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                await _check_in_once()
+                now = _flower()
+            before = now
+        except Exception as e:
+            print(f"[check-in] flower watch error: {e}")
 
 
 async def _check_in_loop() -> None:
@@ -1613,6 +1685,7 @@ async def ingest_loop():
         asyncio.create_task(_connectivity_ping_loop())
         if _data_mode():
             asyncio.create_task(_check_in_loop())
+            asyncio.create_task(_flower_watch_loop())
     await asyncio.gather(
         _read_loop(active_sensors),
         _upload_loop(),
