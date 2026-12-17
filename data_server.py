@@ -133,7 +133,7 @@ def check_in_headers(device_id: str, token: str, unit_code: str,
 def check_in(device_id: str, token: str, unit_code: str, have: int = 0,
              firmware: str = "", channel: str = "", hardware: str = "",
              timeout: float = TIMEOUT_S, remote: str = "",
-             wiring: str = "") -> "tuple[int, dict | None]":
+             wiring: str = "", flower: "dict | None" = None) -> "tuple[int, dict | None]":
     """POST unit-check-in. Returns (HTTP status, reply) — status 0 when Supabase
     could not be reached at all. 401: the token isn't this series' (or the series
     isn't active, or it is registered to another flower).
@@ -142,10 +142,15 @@ def check_in(device_id: str, token: str, unit_code: str, have: int = 0,
     for a one-off key, which comes back as reply["remote_key"].
 
     wiring: hardware_record.wiring_summary(): "ok", fault codes such as
-    "IN4-open,sensor", or "" (not checked yet, left out)."""
+    "IN4-open,sensor", or "" (not checked yet, left out).
+
+    flower: where the stem is, for the tag page (ingest._flower()): {"state",
+    "height_mm", "activity", "moved_at"}. Left out on a Pi without a flower."""
     body = {"have": int(have)}
     if remote:
         body["remote"] = remote
+    if flower:
+        body["flower"] = flower
     req = urllib.request.Request(
         CHECK_IN_URL, method="POST",
         data=json.dumps(body).encode(),
