@@ -30,12 +30,14 @@ case "$1" in
       [ -f "{tmp_path}/up-fails" ] && exit 1; echo Running > "{state}" ;;
   logout) rm -f "{state}" ;;
 esac''')
-    tool("systemctl", "exit 0")
+    tool("systemctl", f'[ "$1" = reload-or-restart ] && touch "{tmp_path}/ssh-up"; exit 0')
+    tool("ss", f'[ -f "{tmp_path}/ssh-up" ] && echo "LISTEN 0 128 0.0.0.0:22 0.0.0.0:*"; exit 0')
     tool("sshd", f'[ -f "{tmp_path}/sshd-bad" ] && exit 1; exit 0')
     team = tmp_path / "team_keys"
     team.write_text("# comment\n" + TEAM + "\n")
     env = {**os.environ, "TAILSCALE": str(tmp_path / "bin" / "tailscale"),
            "SYSTEMCTL": str(tmp_path / "bin" / "systemctl"), "SSHD": str(tmp_path / "bin" / "sshd"),
+           "SS": str(tmp_path / "bin" / "ss"),
            "STATE_DIR": str(tmp_path / "lib"), "SSHD_DROPIN": str(tmp_path / "sshd.d" / "01-schoolair-remote.conf"),
            "AUTH_KEYS": str(tmp_path / "home" / ".ssh" / "authorized_keys"), "TEAM_KEYS": str(team),
            "ADMIN_USER": os.environ.get("USER", "admin")}
@@ -165,3 +167,35 @@ def test_install_uses_the_shipped_key_and_signed_source(box, tmp_path):
 
 def test_install_does_nothing_when_tailscale_is_there(box):
     assert box.run("install") == (0, "[schoolair-remote] tailscale already installed")
+
+
+def test_joined_with_ssh_down_brings_ssh_back_quietly(box):
+    """ZYQMF, 2026-12-18: on the tailnet but ssh refused. The next status locks
+    ssh to the team key and starts it; the output stays the one word ingest reads."""
+    (box.path / "ts-state").write_text("Running")
+    assert box.run("status") == (0, "joined")
+    assert "PasswordAuthentication no" in box.read("SSHD_DROPIN")
+    assert TEAM in box.read("AUTH_KEYS")
+    assert any(l.startswith("systemctl reload-or-restart ssh") for l in box.log())
+
+
+def test_joined_with_ssh_up_touches_nothing(box):
+    (box.path / "ts-state").write_text("Running")
+    (box.path / "ssh-up").write_text("")
+    assert box.run("status") == (0, "joined")
+    assert box.read("SSHD_DROPIN") is None
+    assert not any(l.startswith("systemctl") for l in box.log())
+
+
+def test_ssh_is_never_touched_before_joining(box):
+    for st in ("NeedsLogin", "Starting"):
+        (box.path / "ts-state").write_text(st)
+        box.run("status")
+    assert box.read("SSHD_DROPIN") is None
+
+
+def test_settings_sshd_rejects_still_say_joined(box):
+    (box.path / "ts-state").write_text("Running")
+    (box.path / "sshd-bad").write_text("")
+    assert box.run("status") == (0, "joined")
+    assert box.read("SSHD_DROPIN") is None

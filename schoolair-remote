@@ -21,6 +21,7 @@ set -u
 TAILSCALE="${TAILSCALE:-tailscale}"
 SYSTEMCTL="${SYSTEMCTL:-systemctl}"
 SSHD="${SSHD:-/usr/sbin/sshd}"
+SS="${SS:-ss}"
 STATE_DIR="${STATE_DIR:-/var/lib/schoolair}"
 OFF_FILE="${STATE_DIR}/remote-off"
 # Staff testbeds keep key-only SSH from the LAN too, as a way back in (created by hand).
@@ -43,7 +44,10 @@ status() {
     elif ! have_tailscale; then echo missing
     else
         case "$(backend_state)" in
-            Running) echo joined ;;
+            # Joined but nothing answers on port 22 (ZYQMF, 2026-12-18: on the
+            # tailnet, ssh refused): lock and start ssh again, quietly, since
+            # ingest reads this command's whole output as the state.
+            Running) ssh_up || lock_ssh >/dev/null 2>&1; echo joined ;;
             # Never logged in (or logged out): ask the server for a key.
             NeedsLogin|NeedsMachineAuth|Stopped|"") echo wanted ;;
             # Logged in but can't reach Tailscale (e.g. a school network blocks it):
@@ -51,6 +55,11 @@ status() {
             *) echo offline ;;
         esac
     fi
+}
+
+# Something is listening on port 22 (ssh.service or ssh.socket alike).
+ssh_up() {
+    "$SS" -Hltn 'sport = :22' 2>/dev/null | grep -q .
 }
 
 # Only after joining: otherwise a flower could lose SSH with no way back in.
